@@ -1,8 +1,9 @@
-import 'package:push_handler/main.dart';
+import 'package:push_handler/push_handler.dart';
 import 'package:push_handler/src/domain/dto/image_data_dto.dart';
 import 'package:push_handler/src/domain/dto/message_data_dto.dart';
 import 'package:push_handler/src/domain/push_data_models/image_data/image_data.dart';
-import 'package:push_handler/src/domain/push_data_models/message_data/value_objects/message_data_allow_dismiss_value.dart';
+import 'package:push_handler/src/domain/push_data_models/message_data/value_objects/message_data_close_behavior_value.dart';
+import 'package:push_handler/src/domain/push_data_models/message_data/value_objects/message_data_background_color_value.dart';
 import 'package:push_handler/src/domain/push_data_models/message_data/value_objects/message_data_body_value.dart';
 import 'package:push_handler/src/domain/push_data_models/message_data/value_objects/message_data_layout_type_value.dart';
 import 'package:push_handler/src/domain/push_data_models/message_data/value_objects/message_data_title_value.dart';
@@ -11,8 +12,9 @@ class MessageData {
   final MessageDataTitleValue title;
   final MessageDataBodyValue body;
   final ImageData? image;
-  final MessageDataAllowDismissValue allowDismiss;
+  final MessageDataCloseBehaviorValue closeBehavior;
   final MessageDataLayoutTypeValue layoutType;
+  final MessageDataBackgroundColorValue backgroundColor;
   final MessageDataLayoutTypeValue? onClicklayoutType;
   final ChatData? chat;
   final List<StepData> steps;
@@ -23,8 +25,9 @@ class MessageData {
     required this.body,
     this.image,
     this.chat,
-    required this.allowDismiss,
+    required this.closeBehavior,
     required this.layoutType,
+    required this.backgroundColor,
     required this.onClicklayoutType,
     required this.steps,
     required this.buttons,
@@ -45,8 +48,12 @@ class MessageData {
       title: MessageDataTitleValue()..parse(dto.title),
       body: MessageDataBodyValue()..parse(dto.body),
       image: _imageData,
-      allowDismiss: MessageDataAllowDismissValue()..parse(dto.allowDismiss),
+      closeBehavior:
+          MessageDataCloseBehaviorValue()
+            ..parse(dto.closeBehavior),
       layoutType: MessageDataLayoutTypeValue()..parse(dto.layoutType),
+      backgroundColor:
+          MessageDataBackgroundColorValue()..tryParse(dto.backgroundColor),
       onClicklayoutType: MessageDataLayoutTypeValue()..tryParse(dto.onClickLayoutType),
       steps: dto.steps.map((e) => StepData.fromDTO(e)).toList(),
       buttons: dto.buttons.map((e) => ButtonData.fromDTO(e)).toList(),
