@@ -23,20 +23,22 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     this.authChangeStream,
     String Function()? platformResolver,
     this.onPushEvent,
-  })  : _platformResolver = platformResolver ?? _defaultPlatformResolver,
-        _transportClient = transportClientOverride,
-        _deliveryQueue = deliveryQueueOverride ?? PushBackgroundDeliveryQueue(),
-        _enableFirebaseMessaging = enableFirebaseMessaging,
-        presenter = presenterOverride ??
-            PushMessagePresenter(
-              contextProvider: contextProvider,
-              navigationResolver: navigationResolver,
-              gatekeeper: gatekeeper,
-              optionsBuilder: optionsBuilder,
-              onStepSubmit: onStepSubmit,
-              stepValidator: stepValidator,
-              onCustomAction: onCustomAction,
-            );
+    this.hostOwnsNotificationTap = false,
+  }) : _platformResolver = platformResolver ?? _defaultPlatformResolver,
+       _transportClient = transportClientOverride,
+       _deliveryQueue = deliveryQueueOverride ?? PushBackgroundDeliveryQueue(),
+       _enableFirebaseMessaging = enableFirebaseMessaging,
+       presenter =
+           presenterOverride ??
+           PushMessagePresenter(
+             contextProvider: contextProvider,
+             navigationResolver: navigationResolver,
+             gatekeeper: gatekeeper,
+             optionsBuilder: optionsBuilder,
+             onStepSubmit: onStepSubmit,
+             stepValidator: stepValidator,
+             onCustomAction: onCustomAction,
+           );
 
   final PushTransportConfig transportConfig;
   final BuildContext? Function()? contextProvider;
@@ -45,10 +47,12 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
   final Future<void> Function()? presentationGate;
   final Future<bool> Function(StepData step)? gatekeeper;
   final Future<List<OptionItem>> Function(OptionSource source)? optionsBuilder;
-  final Future<void> Function(AnswerPayload answer, StepData step)? onStepSubmit;
+  final Future<void> Function(AnswerPayload answer, StepData step)?
+  onStepSubmit;
   final String? Function(StepData step, String? value)? stepValidator;
   final Future<void> Function(ButtonData button, StepData step)? onCustomAction;
   final void Function(PushEvent event)? onPushEvent;
+  final bool hostOwnsNotificationTap;
   final Stream<dynamic>? authChangeStream;
   final String Function() _platformResolver;
   final PushMessagePresenter presenter;
@@ -91,14 +95,15 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     _transportClient ??= PushTransportClient(transportConfig);
     if (_enableFirebaseMessaging) {
       await PushHandler.requestPermission();
-      FirebaseMessaging.onBackgroundMessage(
-        pushHandlerBackgroundEntryPoint,
-      );
+      FirebaseMessaging.onBackgroundMessage(pushHandlerBackgroundEntryPoint);
       pushHandler = PushHandler(
         onbackgroundStartMessage: _handleBackgroundMessage,
         onMessage: (message) => _handleMessage(message, source: 'in_app'),
         onMessageOpenedApp: (message) =>
             _handleMessage(message, source: 'notification_tap'),
+        dispatchOpenedAppToOnMessage: false,
+        listenForNotificationTaps: !hostOwnsNotificationTap,
+        registerBackgroundHandler: false,
       );
       await pushHandler.init();
     }
@@ -131,43 +136,144 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     await _handleMessage(message, source: 'in_app');
   }
 
+  @visibleForTesting
+  Future<void> handleNotificationTapForTesting(RemoteMessage message) async {
+    await _handleMessage(message, source: 'notification_tap');
+  }
+
+  void handleNotificationTap(
+    RemoteMessage message, {
+    DateTime? observedAt,
+    bool presentMessage = true,
+  }) {
+    if (!hostOwnsNotificationTap) {
+      throw StateError(
+        'The host can only delegate taps when hostOwnsNotificationTap is enabled.',
+      );
+    }
+    unawaited(
+      _handleMessage(
+        message,
+        source: 'notification_tap',
+        observedAtOverride: observedAt,
+        presentDelegatedTap: presentMessage,
+      ).catchError((Object error) {
+        _log('[Push] Delegated tap handling failed: $error');
+      }),
+    );
+  }
+
+  @visibleForTesting
+  Future<void> handleBackgroundMessageForTesting(RemoteMessage message) async {
+    await _handleBackgroundMessage(message);
+  }
+
   Future<void> _handleBackgroundMessage(RemoteMessage message) async {
     final pushMessageId = message.data['push_message_id']?.toString();
     if (pushMessageId == null || pushMessageId.isEmpty) return;
-    final messageInstanceId =
-        message.data['message_instance_id']?.toString() ?? message.messageId;
-    await PushTransportBackgroundReporter.reportDelivered(pushMessageId);
+    final observedAt = DateTime.now().toUtc();
+    final messageInstanceId = message.data['message_instance_id']?.toString();
+    final legacyMessageId = message.messageId;
+    final deviceId = await transportConfig.deviceIdProvider?.call();
+    await _reportReceipt(
+      client: _transportClient,
+      pushMessageId: pushMessageId,
+      action: 'delivered',
+      messageInstanceId: messageInstanceId,
+      legacyMessageId: legacyMessageId,
+      deviceId: deviceId,
+      observedAt: observedAt,
+    );
     _emitPushEvent(
       PushEvent(
         type: 'delivered',
         pushId: pushMessageId,
         appState: 'background',
         source: 'background_delivery',
-        timestamp: DateTime.now().toUtc(),
+        timestamp: observedAt,
         messageInstanceId: messageInstanceId,
       ),
     );
     await onBackgroundMessage(message);
   }
 
-  Future<void> _handleMessage(RemoteMessage message,
-      {required String source}) async {
+  Future<void> _handleMessage(
+    RemoteMessage message, {
+    required String source,
+    DateTime? observedAtOverride,
+    bool presentDelegatedTap = true,
+  }) async {
     final client = _transportClient;
-    if (client == null) return;
+    final observedAt = (observedAtOverride ?? DateTime.now()).toUtc();
     final pushMessageId = message.data['push_message_id']?.toString();
     if (pushMessageId == null || pushMessageId.isEmpty) {
       _messageController.add(message);
       return;
     }
-    final messageInstanceId =
-        message.data['message_instance_id']?.toString() ?? message.messageId;
+    final messageInstanceId = message.data['message_instance_id']?.toString();
+    if (source == 'notification_tap') {
+      _emitPushEvent(
+        PushEvent(
+          type: 'opened',
+          pushId: pushMessageId,
+          appState: 'foreground',
+          source: source,
+          timestamp: observedAt,
+          messageInstanceId: messageInstanceId,
+        ),
+      );
+      await _reportReceipt(
+        client: client,
+        pushMessageId: pushMessageId,
+        action: 'opened',
+        messageInstanceId: messageInstanceId,
+        legacyMessageId: message.messageId,
+        deviceId: await transportConfig.deviceIdProvider?.call(),
+        observedAt: observedAt,
+      );
+      if (hostOwnsNotificationTap && !presentDelegatedTap) {
+        _messageController.add(message);
+        return;
+      }
+    } else {
+      _emitPushEvent(
+        PushEvent(
+          type: 'delivered',
+          pushId: pushMessageId,
+          appState: 'foreground',
+          source: source,
+          timestamp: observedAt,
+          messageInstanceId: messageInstanceId,
+        ),
+      );
+      await _reportDelivered(
+        message,
+        client,
+        observedAt: observedAt,
+        messageInstanceId: messageInstanceId,
+        legacyMessageId: message.messageId,
+      );
+    }
     await _deliveryQueue.removeByIds([pushMessageId]);
+    if (client == null) {
+      if (source != 'notification_tap' || presentDelegatedTap) {
+        await _deliveryQueue.enqueue(
+          PushDeliveryQueueItem(
+            pushMessageId: pushMessageId,
+            receivedAtIso: observedAt.toIso8601String(),
+            messageInstanceId: messageInstanceId,
+            legacyMessageId: message.messageId,
+            deliveryReported: true,
+          ),
+        );
+      }
+      return;
+    }
     final payload = await _fetchPayload(client, pushMessageId);
     final mergedMessage = payload == null
         ? message
         : _mergePayloadIntoMessage(message, payload.payload);
     _messageController.add(mergedMessage);
-    await _reportDelivered(mergedMessage, client);
     if (payload == null) return;
     final deviceId = await transportConfig.deviceIdProvider?.call();
     if (deviceId == null || deviceId.isEmpty) return;
@@ -189,13 +295,13 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     if (!_enableFirebaseMessaging) return;
     final client = _transportClient;
     if (client == null) return;
-    _tokenRefreshSubscription =
-        FirebaseMessaging.instance.onTokenRefresh.listen((token) {
-      debugPrint(
-        '[Push] Token refreshed; registering token_len=${token.length}.',
-      );
-      unawaited(_registerToken(token, client));
-    });
+    _tokenRefreshSubscription = FirebaseMessaging.instance.onTokenRefresh
+        .listen((token) {
+          debugPrint(
+            '[Push] Token refreshed; registering token_len=${token.length}.',
+          );
+          unawaited(_registerToken(token, client));
+        });
   }
 
   void _listenForAuthChanges() {
@@ -249,8 +355,9 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     final client = _transportClient;
     if (client == null) return;
     final items = await _deliveryQueue.load();
+    final pendingReceipts = await _deliveryQueue.loadReceipts();
     _log('[Push] Background queue size: ${items.length}.');
-    if (items.isEmpty) return;
+    if (items.isEmpty && pendingReceipts.isEmpty) return;
     final deviceId = await transportConfig.deviceIdProvider?.call();
     final authToken = await transportConfig.tokenProvider?.call();
     if (deviceId == null ||
@@ -260,13 +367,42 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
       return;
     }
 
+    for (final receipt in pendingReceipts) {
+      if (receipt.deviceId != deviceId) {
+        continue;
+      }
+      final observedAt = DateTime.tryParse(receipt.observedAtIso);
+      if (observedAt == null) {
+        await _deliveryQueue.removeReceipt(receipt);
+        continue;
+      }
+      try {
+        await client.reportAction(
+          pushMessageId: receipt.pushMessageId,
+          action: receipt.action,
+          stepIndex: 0,
+          deviceId: receipt.deviceId,
+          messageId: receipt.legacyMessageId,
+          messageInstanceId: receipt.messageInstanceId,
+          observedAt: observedAt,
+        );
+        await _deliveryQueue.removeReceipt(receipt);
+      } catch (_) {
+        // Keep the independent receipt key for the next flush.
+      }
+    }
+
+    if (items.isEmpty) return;
+
     final nextItems = <PushDeliveryQueueItem>[];
     for (final item in items) {
       final receivedAt = DateTime.tryParse(item.receivedAtIso);
       if (receivedAt == null) {
         continue;
       }
-    _log('[Push] Background queue processing ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.');
+      _log(
+        '[Push] Background queue processing ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.',
+      );
       final payload = await _fetchPayload(client, item.pushMessageId);
       if (payload == null) {
         nextItems.add(item);
@@ -274,7 +410,9 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
       }
       final expiresAt = payload.expiresAt;
       if (expiresAt != null && receivedAt.isAfter(expiresAt)) {
-      _log('[Push] Background queue expired ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.');
+        _log(
+          '[Push] Background queue expired ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.',
+        );
         continue;
       }
 
@@ -286,15 +424,28 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
             action: 'delivered',
             stepIndex: 0,
             deviceId: deviceId,
-            messageId: item.messageInstanceId,
-            metadata: {
-              'received_at': item.receivedAtIso,
-            },
+            messageId: item.legacyMessageId,
+            messageInstanceId: item.messageInstanceId,
+            observedAt: receivedAt,
           );
           deliveryReported = true;
         } catch (_) {
-          nextItems.add(item);
-          continue;
+          try {
+            await _deliveryQueue.enqueueReceipt(
+              PushReceiptQueueItem(
+                pushMessageId: item.pushMessageId,
+                action: 'delivered',
+                messageInstanceId: item.messageInstanceId,
+                legacyMessageId: item.legacyMessageId,
+                deviceId: deviceId,
+                observedAtIso: item.receivedAtIso,
+              ),
+            );
+            deliveryReported = true;
+          } catch (_) {
+            nextItems.add(item);
+            continue;
+          }
         }
       }
 
@@ -308,7 +459,9 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
         source: 'background_delivery',
       );
       if (presented) {
-      _log('[Push] Background queue sent ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.');
+        _log(
+          '[Push] Background queue sent ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.',
+        );
         await _deliveryQueue.removeByIds([item.pushMessageId]);
         continue;
       }
@@ -318,10 +471,13 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
           pushMessageId: item.pushMessageId,
           receivedAtIso: item.receivedAtIso,
           messageInstanceId: item.messageInstanceId,
+          legacyMessageId: item.legacyMessageId,
           deliveryReported: deliveryReported,
         ),
       );
-      _log('[Push] Background queue failed ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.');
+      _log(
+        '[Push] Background queue failed ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.',
+      );
     }
 
     await _deliveryQueue.save(nextItems);
@@ -390,18 +546,16 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     return DateTime.tryParse(text);
   }
 
-  Future<void> _registerToken(
-    String token,
-    PushTransportClient client,
-  ) async {
+  Future<void> _registerToken(String token, PushTransportClient client) async {
     final deviceId = await transportConfig.deviceIdProvider?.call();
     if (deviceId == null || deviceId.isEmpty) {
       _log('[Push] Device id missing; skip register.');
       return;
     }
     final platform = _platformResolver();
-    final resolvedPlatform =
-        (platform == 'android' || platform == 'ios') ? platform : 'web';
+    final resolvedPlatform = (platform == 'android' || platform == 'ios')
+        ? platform
+        : 'web';
     _log(
       '[Push] Registering device: device_id=$deviceId platform=$resolvedPlatform '
       'token_len=${token.length}.',
@@ -415,24 +569,64 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
 
   Future<void> _reportDelivered(
     RemoteMessage message,
-    PushTransportClient client,
-  ) async {
+    PushTransportClient? client, {
+    required DateTime observedAt,
+    required String? messageInstanceId,
+    required String? legacyMessageId,
+  }) async {
     final pushMessageId = message.data['push_message_id']?.toString();
     if (pushMessageId == null || pushMessageId.isEmpty) return;
     final deviceId = await transportConfig.deviceIdProvider?.call();
     if (deviceId == null || deviceId.isEmpty) return;
-    final deliveryId =
-        message.data['message_instance_id']?.toString() ?? message.messageId;
+    await _reportReceipt(
+      client: client,
+      pushMessageId: pushMessageId,
+      action: 'delivered',
+      messageInstanceId: messageInstanceId,
+      legacyMessageId: legacyMessageId,
+      deviceId: deviceId,
+      observedAt: observedAt,
+    );
+  }
+
+  Future<void> _reportReceipt({
+    required PushTransportClient? client,
+    required String pushMessageId,
+    required String action,
+    required String? messageInstanceId,
+    required String? legacyMessageId,
+    required String? deviceId,
+    required DateTime observedAt,
+  }) async {
+    if (deviceId == null || deviceId.isEmpty) return;
+    final receipt = PushReceiptQueueItem(
+      pushMessageId: pushMessageId,
+      action: action,
+      messageInstanceId: messageInstanceId,
+      legacyMessageId: legacyMessageId,
+      deviceId: deviceId,
+      observedAtIso: observedAt.toUtc().toIso8601String(),
+    );
+    if (client == null) {
+      await _deliveryQueue.enqueueReceipt(receipt);
+      return;
+    }
     try {
       await client.reportAction(
         pushMessageId: pushMessageId,
-        action: 'delivered',
+        action: action,
         stepIndex: 0,
         deviceId: deviceId,
-        messageId: deliveryId,
+        messageId: legacyMessageId,
+        messageInstanceId: messageInstanceId,
+        observedAt: observedAt,
       );
     } catch (_) {
-      // Ignore delivery reporting failures.
+      try {
+        await _deliveryQueue.enqueueReceipt(receipt);
+      } catch (_) {
+        _log('[Push] Receipt retry queue unavailable.');
+      }
     }
   }
 
@@ -441,8 +635,7 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     Map<String, dynamic> payload,
   ) {
     final pushMessageId = message.data['push_message_id']?.toString();
-    final messageInstanceId =
-        message.data['message_instance_id']?.toString();
+    final messageInstanceId = message.data['message_instance_id']?.toString();
     final mergedData = Map<String, dynamic>.from(payload);
     if (pushMessageId != null && pushMessageId.isNotEmpty) {
       mergedData['push_message_id'] = pushMessageId;
@@ -467,14 +660,16 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     String? deliveryId,
     required String source,
   }) async {
-    final presentationKey =
-        _resolvePresentationKey(pushMessageId, messageInstanceId);
+    final presentationKey = _resolvePresentationKey(
+      pushMessageId,
+      messageInstanceId,
+    );
     if (_shouldSkipPresentation(presentationKey)) {
-    _log('[Push] Presentation skipped (dedupe) for $presentationKey.');
+      _log('[Push] Presentation skipped (dedupe) for $presentationKey.');
       return true;
     }
     if (!_markPresenting(presentationKey)) {
-    _log('[Push] Presentation skipped (in-flight) for $presentationKey.');
+      _log('[Push] Presentation skipped (in-flight) for $presentationKey.');
       return true;
     }
     final gate = presentationGate;
@@ -498,59 +693,58 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
       await presenter.present(
         messageData: messageData,
         deviceId: deviceId,
-        reportAction: ({
-          required String action,
-          required int stepIndex,
-          required StepData step,
-          String? buttonKey,
-          ButtonData? button,
-          String? deviceId,
-        }) {
-          _log(
-            '[Push] action report queued: action=$action step_index=$stepIndex'
-            ' button_key=${buttonKey ?? '-'} message_id=${deliveryId ?? '-'}',
-          );
-          _emitPushEvent(
-            PushEvent(
-              type: _resolveEventType(action),
-              pushId: pushMessageId,
-              appState: 'foreground',
-              source: source,
-              timestamp: DateTime.now().toUtc(),
-              messageInstanceId: deliveryId ?? messageInstanceId,
-              stepSlug: step.slug.isEmpty ? null : step.slug,
-              stepType: step.type.isEmpty ? null : step.type,
-              buttonKey: buttonKey,
-              actionType: button?.routeType.value?.name,
-              routeKey: button?.routeKey.value.isEmpty == true
-                  ? null
-                  : button?.routeKey.value,
-              metadata: {
-                'step_slug': step.slug,
-                'step_type': step.type,
-              },
-            ),
-          );
-          unawaited(
-            client
-                .reportAction(
-                  pushMessageId: pushMessageId,
-                  action: action,
-                  stepIndex: stepIndex,
+        reportAction:
+            ({
+              required String action,
+              required int stepIndex,
+              required StepData step,
+              String? buttonKey,
+              ButtonData? button,
+              String? deviceId,
+            }) {
+              _log(
+                '[Push] action report queued: action=$action step_index=$stepIndex'
+                ' button_key=${buttonKey ?? '-'} message_id=${deliveryId ?? '-'}',
+              );
+              _emitPushEvent(
+                PushEvent(
+                  type: _resolveEventType(action),
+                  pushId: pushMessageId,
+                  appState: 'foreground',
+                  source: source,
+                  timestamp: DateTime.now().toUtc(),
+                  messageInstanceId: deliveryId ?? messageInstanceId,
+                  stepSlug: step.slug.isEmpty ? null : step.slug,
+                  stepType: step.type.isEmpty ? null : step.type,
                   buttonKey: buttonKey,
-                  deviceId: deviceId,
-                  messageId: deliveryId ?? messageInstanceId,
-                  metadata: {
-                    'step_slug': step.slug,
-                    'step_type': step.type,
-                    if ((deliveryId ?? messageInstanceId) != null)
-                      'message_instance_id': (deliveryId ?? messageInstanceId),
-                  },
-                )
-                .catchError((_) {}),
-          );
-          return Future.value();
-        },
+                  actionType: button?.routeType.value?.name,
+                  routeKey: button?.routeKey.value.isEmpty == true
+                      ? null
+                      : button?.routeKey.value,
+                  metadata: {'step_slug': step.slug, 'step_type': step.type},
+                ),
+              );
+              unawaited(
+                client
+                    .reportAction(
+                      pushMessageId: pushMessageId,
+                      action: action,
+                      stepIndex: stepIndex,
+                      buttonKey: buttonKey,
+                      deviceId: deviceId,
+                      messageId: deliveryId ?? messageInstanceId,
+                      metadata: {
+                        'step_slug': step.slug,
+                        'step_type': step.type,
+                        if ((deliveryId ?? messageInstanceId) != null)
+                          'message_instance_id':
+                              (deliveryId ?? messageInstanceId),
+                      },
+                    )
+                    .catchError((_) {}),
+              );
+              return Future.value();
+            },
       );
     } finally {
       _clearPresenting(presentationKey);
