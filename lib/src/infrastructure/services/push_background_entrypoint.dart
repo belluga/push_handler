@@ -25,7 +25,7 @@ Future<void> pushHandlerBackgroundEntryPoint(RemoteMessage message) async {
   log('[Push] Background entrypoint invoked.');
   final queue = PushBackgroundDeliveryQueue();
   final resolvedStored = stored;
-  final receipt = PushReceiptQueueItem.fromMessage(
+  var receipt = PushReceiptQueueItem.fromMessage(
     message: message,
     pushMessageId: pushMessageId,
     action: 'delivered',
@@ -43,13 +43,16 @@ Future<void> pushHandlerBackgroundEntryPoint(RemoteMessage message) async {
     PushTransportRegistry.configure(config);
     try {
       final client = PushTransportClient(config);
+      final pending = await queue.pendingIndividualReceipt(receipt);
+      receipt = pending ?? receipt;
       await client.reportDelivered(
         pushMessageId: pushMessageId,
         deviceId: resolvedStored.deviceId,
         messageId: receipt.transportMessageId,
         messageInstanceId: receipt.receiptInstanceId,
-        observedAt: receivedAt,
+        observedAt: DateTime.parse(receipt.observedAtIso),
       );
+      if (pending != null) await queue.removeReceipt(pending);
       receiptHandled = true;
     } catch (_) {
       log('[Push] Background delivery failed; enqueueing.');
@@ -72,6 +75,7 @@ Future<void> pushHandlerBackgroundEntryPoint(RemoteMessage message) async {
         messageInstanceId: receipt.messageInstanceId,
         legacyMessageId: receipt.legacyMessageId,
         deliveryReported: receiptHandled,
+        individualDelivery: receipt.individualDelivery,
       ),
     );
   } catch (error) {

@@ -49,27 +49,75 @@ class PushBackgroundDeliveryQueue {
       try {
         final decoded = jsonDecode(entry.value);
         if (decoded is Map<String, dynamic>) {
-          items.add(PushReceiptQueueItem.fromMap(decoded));
+          final item = PushReceiptQueueItem.fromMap(decoded);
+          if (DateTime.tryParse(item.observedAtIso) != null) {
+            items.add(item);
+          } else {
+            await _storage.delete(key: entry.key);
+          }
         }
       } catch (_) {
         await _storage.delete(key: entry.key);
       }
     }
+    items.sort(
+      (a, b) => DateTime.parse(
+        a.observedAtIso,
+      ).compareTo(DateTime.parse(b.observedAtIso)),
+    );
     return items;
   }
 
+  Future<PushReceiptQueueItem?> pendingIndividualReceipt(
+    PushReceiptQueueItem observation,
+  ) async {
+    if (!observation.individualDelivery) return null;
+    final pendingReceipts = [...await loadReceipts()];
+    if (observation.action == 'delivered') {
+      for (final item in await load()) {
+        if (item.individualDelivery && !item.deliveryReported) {
+          pendingReceipts.add(item.deliveryReceipt(deviceId: ''));
+        }
+      }
+    }
+    var earliestAt = DateTime.parse(observation.observedAtIso);
+    PushReceiptQueueItem? earliest;
+    for (final pending in pendingReceipts) {
+      if (!pending.individualDelivery ||
+          (pending.deviceId.isNotEmpty &&
+              pending.deviceId != observation.deviceId) ||
+          pending.keyForDevice(observation.deviceId) != observation.key) {
+        continue;
+      }
+      final pendingAt = DateTime.tryParse(pending.observedAtIso);
+      if (pendingAt != null && !pendingAt.isAfter(earliestAt)) {
+        earliest = pending;
+        earliestAt = pendingAt;
+      }
+    }
+    return earliest;
+  }
+
   Future<void> enqueueReceipt(PushReceiptQueueItem item) async {
-    final key = _receiptStorageKey(item.key);
-    if (await _storage.read(key: key) != null) return;
+    final key = _receiptStorageKey(item);
+    if (!item.individualDelivery && await _storage.read(key: key) != null) {
+      return;
+    }
     await _storage.write(key: key, value: jsonEncode(item.toMap()));
   }
 
   Future<void> removeReceipt(PushReceiptQueueItem item) async {
-    await _storage.delete(key: _receiptStorageKey(item.key));
+    await _storage.delete(key: _receiptStorageKey(item));
   }
 
-  String _receiptStorageKey(String key) =>
-      '$_receiptKeyPrefix${base64Url.encode(utf8.encode(key))}';
+  String _receiptStorageKey(PushReceiptQueueItem item) {
+    // Separate observations can arrive from different isolates. Keeping their
+    // keys distinct prevents a later storage write from replacing an arrival.
+    final key = item.individualDelivery
+        ? '${item.key}|${item.observedAtIso}'
+        : item.key;
+    return '$_receiptKeyPrefix${base64Url.encode(utf8.encode(key))}';
+  }
 }
 
 class PushDeliveryQueueItem {
@@ -79,6 +127,7 @@ class PushDeliveryQueueItem {
     this.messageInstanceId,
     this.legacyMessageId,
     this.deliveryReported = false,
+    this.individualDelivery = false,
   });
 
   final String pushMessageId;
@@ -86,6 +135,18 @@ class PushDeliveryQueueItem {
   final String? messageInstanceId;
   final String? legacyMessageId;
   final bool deliveryReported;
+  final bool individualDelivery;
+
+  PushReceiptQueueItem deliveryReceipt({required String deviceId}) =>
+      PushReceiptQueueItem(
+        pushMessageId: pushMessageId,
+        action: 'delivered',
+        messageInstanceId: messageInstanceId,
+        legacyMessageId: legacyMessageId,
+        deviceId: deviceId,
+        observedAtIso: receivedAtIso,
+        individualDelivery: individualDelivery,
+      );
 
   factory PushDeliveryQueueItem.fromMap(Map<String, dynamic> map) {
     return PushDeliveryQueueItem(
@@ -94,6 +155,7 @@ class PushDeliveryQueueItem {
       messageInstanceId: map['message_instance_id']?.toString(),
       legacyMessageId: map['legacy_message_id']?.toString(),
       deliveryReported: map['delivery_reported'] == true,
+      individualDelivery: map['individual_delivery'] == true,
     );
   }
 
@@ -103,6 +165,7 @@ class PushDeliveryQueueItem {
     'message_instance_id': messageInstanceId,
     'legacy_message_id': legacyMessageId,
     'delivery_reported': deliveryReported,
+    'individual_delivery': individualDelivery,
   };
 }
 
@@ -150,12 +213,14 @@ class PushReceiptQueueItem {
         message.data['delivery_topology'] == 'individual_direct',
   );
 
-  String get key {
+  String get key => keyForDevice(deviceId);
+
+  String keyForDevice(String installation) {
     final messageReference =
         messageInstanceId != null && messageInstanceId!.isNotEmpty
         ? messageInstanceId
         : legacyMessageId ?? '';
-    return '$pushMessageId|$messageReference|$deviceId|$action';
+    return '$pushMessageId|$messageReference|$installation|$action';
   }
 
   factory PushReceiptQueueItem.fromMap(Map<String, dynamic> map) =>

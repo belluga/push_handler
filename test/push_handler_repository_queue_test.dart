@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:push_handler/push_handler.dart';
@@ -38,6 +39,154 @@ void main() {
       },
     };
   }
+
+  for (final duplicate in ['none', 'live', 'queued']) {
+    test(
+      'native storage fallback retains the individual receipt, duplicate=$duplicate',
+      () async {
+        var rejectReceiptWrite = true;
+        mockSecureStorage(
+          beforeWrite: (key, _) async {
+            if (rejectReceiptWrite && key.startsWith('push_handler.receipt.')) {
+              throw PlatformException(code: 'receipt_store_unavailable');
+            }
+          },
+        );
+        const instanceId = '71e13c57-c57d-4b39-93a2-34fe5d168b3b';
+        const message = RemoteMessage(
+          data: {
+            'push_message_id': 'fallback-direct',
+            'message_instance_id': instanceId,
+            'delivery_topology': 'individual_direct',
+          },
+        );
+        await pushHandlerBackgroundEntryPoint(message);
+        final queue = PushBackgroundDeliveryQueue();
+        final observedAt = DateTime.parse(
+          (await queue.load()).single.receivedAtIso,
+        );
+        expect(await queue.loadReceipts(), isEmpty);
+        rejectReceiptWrite = false;
+
+        final client = FakePushTransportClient(fetchResponse: null);
+        final repository = PushHandlerRepositoryDefault(
+          transportConfig: buildTransportConfig(),
+          contextProvider: null,
+          navigationResolver: null,
+          onBackgroundMessage: (_) async {},
+          transportClientOverride: client,
+          enableFirebaseMessaging: false,
+        );
+        if (duplicate == 'live') {
+          await repository.handleMessageForTesting(message);
+        } else if (duplicate == 'queued') {
+          await queue.enqueueReceipt(
+            PushReceiptQueueItem.fromMessage(
+              message: message,
+              pushMessageId: 'fallback-direct',
+              action: 'delivered',
+              deviceId: 'device-id',
+              observedAt: observedAt.add(const Duration(seconds: 1)),
+            ),
+          );
+        }
+        await repository.flushBackgroundQueue();
+        await repository.flushBackgroundQueue();
+
+        expect(client.actions, hasLength(1));
+        expect(client.actions.single['action'], 'delivered');
+        expect(client.actions.single['message_instance_id'], instanceId);
+        expect(client.actions.single['observed_at'], observedAt);
+      },
+    );
+  }
+
+  test(
+    'overlapping writes preserve the first observed individual arrival',
+    () async {
+      final laterWriting = Completer<void>();
+      final earlierWritten = Completer<void>();
+      mockSecureStorage(
+        beforeWrite: (_, value) async {
+          if (value.contains('23:59:57')) {
+            await laterWriting.future;
+          } else {
+            laterWriting.complete();
+            await earlierWritten.future;
+          }
+        },
+        afterWrite: (_, value) {
+          if (value.contains('23:59:57')) earlierWritten.complete();
+        },
+      );
+      PushReceiptQueueItem observation(String time) => PushReceiptQueueItem(
+        pushMessageId: 'overlapping-direct',
+        action: 'delivered',
+        messageInstanceId: '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+        legacyMessageId: null,
+        deviceId: 'device-id',
+        observedAtIso: time,
+        individualDelivery: true,
+      );
+      final earlier = observation('2026-12-23T23:59:57.000Z');
+      final later = observation('2026-12-23T23:59:59.000Z');
+      final queue = PushBackgroundDeliveryQueue();
+      await Future.wait([
+        queue.enqueueReceipt(earlier),
+        queue.enqueueReceipt(later),
+      ]);
+
+      expect(
+        (await queue.loadReceipts()).first.observedAtIso,
+        earlier.observedAtIso,
+      );
+    },
+  );
+
+  test(
+    'a live duplicate reuses an earlier unbound queued observation',
+    () async {
+      final queue = FakePushBackgroundDeliveryQueue();
+      const instanceId = '71e13c57-c57d-4b39-93a2-34fe5d168b3b';
+      final earlier = DateTime.parse('2026-12-23T23:59:57.000Z');
+      queue.receipts = [
+        PushReceiptQueueItem(
+          pushMessageId: 'repeat-direct',
+          action: 'delivered',
+          messageInstanceId: instanceId,
+          legacyMessageId: null,
+          deviceId: '',
+          observedAtIso: earlier.toIso8601String(),
+          individualDelivery: true,
+        ),
+      ];
+      final client = FakePushTransportClient(fetchResponse: null);
+      final repository = PushHandlerRepositoryDefault(
+        transportConfig: buildTransportConfig(),
+        contextProvider: null,
+        navigationResolver: null,
+        onBackgroundMessage: (_) async {},
+        transportClientOverride: client,
+        deliveryQueueOverride: queue,
+        enableFirebaseMessaging: false,
+      );
+
+      await repository.handleMessageForTesting(
+        const RemoteMessage(
+          data: {
+            'push_message_id': 'repeat-direct',
+            'message_instance_id': instanceId,
+            'delivery_topology': 'individual_direct',
+          },
+        ),
+      );
+
+      expect(client.actions.single['observed_at'], earlier);
+      expect(client.actions.single['message_instance_id'], instanceId);
+      expect(client.actions.single['device_id'], 'device-id');
+      expect(queue.receipts, isEmpty);
+    },
+  );
 
   test(
     'two native arrivals survive missing transport and presentation data',
@@ -768,6 +917,37 @@ void main() {
 
     expect(presenter.presented.length, 1);
   });
+}
+
+void mockSecureStorage({
+  required Future<void> Function(String key, String value) beforeWrite,
+  void Function(String key, String value)? afterWrite,
+}) {
+  const channel = MethodChannel('plugins.it_nomads.com/flutter_secure_storage');
+  final messenger =
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
+  final values = <String, String>{};
+  messenger.setMockMethodCallHandler(channel, (call) async {
+    final arguments = call.arguments as Map;
+    switch (call.method) {
+      case 'read':
+        return values[arguments['key']];
+      case 'readAll':
+        return Map.of(values);
+      case 'write':
+        final key = arguments['key'] as String;
+        final value = arguments['value'] as String;
+        await beforeWrite(key, value);
+        values[key] = value;
+        afterWrite?.call(key, value);
+        return null;
+      case 'delete':
+        values.remove(arguments['key']);
+        return null;
+    }
+    throw MissingPluginException(call.method);
+  });
+  addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
 }
 
 class FakePushTransportClient extends PushTransportClient {

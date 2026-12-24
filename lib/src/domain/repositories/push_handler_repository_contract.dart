@@ -349,7 +349,19 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     final client = _transportClient;
     if (client == null) return;
     final items = await _deliveryQueue.load();
-    final pendingReceipts = await _deliveryQueue.loadReceipts();
+    final pendingReceipts = [
+      ...await _deliveryQueue.loadReceipts(),
+      for (final item in items)
+        if (item.individualDelivery && !item.deliveryReported)
+          item.deliveryReceipt(deviceId: ''),
+    ];
+    pendingReceipts.sort((a, b) {
+      final first = DateTime.tryParse(a.observedAtIso);
+      final second = DateTime.tryParse(b.observedAtIso);
+      if (first == null) return second == null ? 0 : 1;
+      if (second == null) return -1;
+      return first.compareTo(second);
+    });
     _log('[Push] Background queue size: ${items.length}.');
     if (items.isEmpty && pendingReceipts.isEmpty) return;
     final deviceId = await transportConfig.deviceIdProvider?.call();
@@ -361,6 +373,7 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
       return;
     }
 
+    final reported = <(bool, String), bool>{};
     for (final receipt in pendingReceipts) {
       if (receipt.deviceId.isNotEmpty && receipt.deviceId != deviceId) {
         continue;
@@ -368,6 +381,15 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
       final observedAt = DateTime.tryParse(receipt.observedAtIso);
       if (observedAt == null) {
         await _deliveryQueue.removeReceipt(receipt);
+        continue;
+      }
+      final receiptKey = (
+        receipt.individualDelivery,
+        receipt.keyForDevice(deviceId),
+      );
+      final previous = reported[receiptKey];
+      if (previous != null) {
+        if (previous) await _deliveryQueue.removeReceipt(receipt);
         continue;
       }
       try {
@@ -381,8 +403,10 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
           observedAt: observedAt,
         );
         await _deliveryQueue.removeReceipt(receipt);
+        reported[receiptKey] = true;
       } catch (_) {
-        // Keep the independent receipt key for the next flush.
+        // Keep both the observation and its later duplicates for a retry.
+        reported[receiptKey] = false;
       }
     }
 
@@ -397,12 +421,12 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
       _log(
         '[Push] Background queue processing ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.',
       );
+      final receipt = item.deliveryReceipt(deviceId: deviceId);
+      var deliveryReported =
+          item.deliveryReported ||
+          reported[(item.individualDelivery, receipt.key)] == true;
       final payload = await _fetchPayload(client, item.pushMessageId);
-      if (payload == null) {
-        nextItems.add(item);
-        continue;
-      }
-      final expiresAt = payload.expiresAt;
+      final expiresAt = payload?.expiresAt;
       if (expiresAt != null && receivedAt.isAfter(expiresAt)) {
         _log(
           '[Push] Background queue expired ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.',
@@ -410,47 +434,22 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
         continue;
       }
 
-      var deliveryReported = item.deliveryReported;
-      if (!deliveryReported) {
-        try {
-          await client.reportAction(
-            pushMessageId: item.pushMessageId,
-            action: 'delivered',
-            stepIndex: 0,
-            deviceId: deviceId,
-            messageId: item.legacyMessageId ?? item.messageInstanceId,
-            observedAt: receivedAt,
-          );
-          deliveryReported = true;
-        } catch (_) {
-          try {
-            await _deliveryQueue.enqueueReceipt(
-              PushReceiptQueueItem(
-                pushMessageId: item.pushMessageId,
-                action: 'delivered',
-                messageInstanceId: item.messageInstanceId,
-                legacyMessageId: item.legacyMessageId,
-                deviceId: deviceId,
-                observedAtIso: item.receivedAtIso,
-              ),
-            );
-            deliveryReported = true;
-          } catch (_) {
-            nextItems.add(item);
-            continue;
-          }
-        }
+      if (!deliveryReported && !item.individualDelivery && payload != null) {
+        deliveryReported = await _sendOrQueueReceipt(client, receipt);
       }
 
-      final presented = await _presentMessageData(
-        payload.messageData,
-        pushMessageId: item.pushMessageId,
-        messageInstanceId: item.messageInstanceId,
-        client: client,
-        deviceId: deviceId,
-        deliveryId: null,
-        source: 'background_delivery',
-      );
+      final presented =
+          payload != null &&
+          deliveryReported &&
+          await _presentMessageData(
+            payload.messageData,
+            pushMessageId: item.pushMessageId,
+            messageInstanceId: item.messageInstanceId,
+            client: client,
+            deviceId: deviceId,
+            deliveryId: null,
+            source: 'background_delivery',
+          );
       if (presented) {
         _log(
           '[Push] Background queue sent ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.',
@@ -466,6 +465,7 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
           messageInstanceId: item.messageInstanceId,
           legacyMessageId: item.legacyMessageId,
           deliveryReported: deliveryReported,
+          individualDelivery: item.individualDelivery,
         ),
       );
       _log(
@@ -575,27 +575,42 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
       deviceId: deviceId,
       observedAt: observedAt,
     );
-    if (client != null && receipt.deviceId.isNotEmpty) {
+    await _sendOrQueueReceipt(client, receipt);
+  }
+
+  Future<bool> _sendOrQueueReceipt(
+    PushTransportClient? client,
+    PushReceiptQueueItem observation,
+  ) async {
+    var receipt = observation;
+    if (client != null && observation.deviceId.isNotEmpty) {
       try {
+        final pending = await _deliveryQueue.pendingIndividualReceipt(
+          observation,
+        );
+        receipt = pending ?? observation;
         await client.reportAction(
-          pushMessageId: pushMessageId,
-          action: action,
+          pushMessageId: receipt.pushMessageId,
+          action: receipt.action,
           stepIndex: 0,
-          deviceId: receipt.deviceId,
+          deviceId: observation.deviceId,
           messageId: receipt.transportMessageId,
           messageInstanceId: receipt.receiptInstanceId,
-          observedAt: observedAt,
+          observedAt: DateTime.parse(receipt.observedAtIso),
         );
-        return;
+        if (pending != null) await _deliveryQueue.removeReceipt(pending);
+        return true;
       } catch (_) {
         // The observation stays eligible for retry independently of its UI.
       }
     }
-    if (!receipt.canQueue) return;
+    if (!receipt.canQueue) return false;
     try {
       await _deliveryQueue.enqueueReceipt(receipt);
+      return true;
     } catch (_) {
       _log('[Push] Receipt retry queue unavailable.');
+      return false;
     }
   }
 
