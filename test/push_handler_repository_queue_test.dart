@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:push_handler/push_handler.dart';
 
@@ -37,6 +38,116 @@ void main() {
       },
     };
   }
+
+  test(
+    'two native arrivals survive missing transport and presentation data',
+    () async {
+      FlutterSecureStorage.setMockInitialValues({});
+      addTearDown(() => FlutterSecureStorage.setMockInitialValues({}));
+      final arrivals = {
+        'first': '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+        'second': '9a2bd059-f2ba-4570-acbc-1e7773c1acea',
+      };
+      for (final arrival in arrivals.entries) {
+        await pushHandlerBackgroundEntryPoint(
+          RemoteMessage(
+            data: {
+              'push_message_id': arrival.key,
+              'message_instance_id': arrival.value,
+              'delivery_topology': 'individual_direct',
+            },
+          ),
+        );
+      }
+
+      final queue = PushBackgroundDeliveryQueue();
+      final observations = <String, DateTime>{
+        for (final receipt in await queue.loadReceipts())
+          receipt.pushMessageId: DateTime.parse(receipt.observedAtIso),
+      };
+      expect(observations.keys, unorderedEquals(arrivals.keys));
+
+      final client = FakePushTransportClient(fetchResponse: null);
+      final repository = PushHandlerRepositoryDefault(
+        transportConfig: buildTransportConfig(),
+        contextProvider: null,
+        navigationResolver: null,
+        onBackgroundMessage: (_) async {},
+        transportClientOverride: client,
+        enableFirebaseMessaging: false,
+      );
+      await repository.flushBackgroundQueue();
+      await repository.flushBackgroundQueue();
+
+      expect(
+        client.actions,
+        unorderedEquals([
+          for (final arrival in arrivals.entries)
+            {
+              'push_message_id': arrival.key,
+              'action': 'delivered',
+              'step_index': 0,
+              'message_instance_id': arrival.value,
+              'message_id': null,
+              'device_id': 'device-id',
+              'observed_at': observations[arrival.key],
+            },
+        ]),
+      );
+      expect(await queue.loadReceipts(), isEmpty);
+    },
+  );
+
+  testWidgets('a topic UUID keeps the legacy receipt protocol', (tester) async {
+    final client = FakePushTransportClient(fetchResponse: null);
+    final repository = PushHandlerRepositoryDefault(
+      transportConfig: buildTransportConfig(),
+      contextProvider: null,
+      navigationResolver: null,
+      onBackgroundMessage: (_) async {},
+      transportClientOverride: client,
+      deliveryQueueOverride: FakePushBackgroundDeliveryQueue(),
+      enableFirebaseMessaging: false,
+    );
+    final message = RemoteMessage(
+      data: {
+        'push_message_id': 'topic-message',
+        'message_instance_id': '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+        'delivery_topology': 'channel_topic',
+      },
+      messageId: 'fcm-topic-notification',
+    );
+
+    await repository.handleMessageForTesting(message);
+    await repository.handleNotificationTapForTesting(message);
+
+    expect(client.actions.map((action) => action['action']), [
+      'delivered',
+      'opened',
+    ]);
+    for (final action in client.actions) {
+      expect(action['message_instance_id'], isNull);
+      expect(action['message_id'], 'fcm-topic-notification');
+    }
+  });
+
+  test(
+    'a receipt stored before topology was captured keeps its queue identity',
+    () {
+      const instanceId = '71e13c57-c57d-4b39-93a2-34fe5d168b3b';
+      final receipt = PushReceiptQueueItem.fromMap({
+        'push_message_id': 'old-message',
+        'message_instance_id': instanceId,
+        'action': 'delivered',
+        'device_id': 'device-id',
+        'observed_at': '2026-12-23T23:59:57.000Z',
+      });
+
+      expect(receipt.key, 'old-message|$instanceId|device-id|delivered');
+      expect(receipt.receiptInstanceId, isNull);
+      expect(receipt.transportMessageId, instanceId);
+    },
+  );
 
   testWidgets('flush presents queued message and clears queue', (tester) async {
     late BuildContext context;
@@ -275,6 +386,7 @@ void main() {
         'data': {
           'push_message_id': 'msg-tap',
           'message_instance_id': '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+          'delivery_topology': 'individual_direct',
         },
       });
 
@@ -331,6 +443,7 @@ void main() {
         'data': {
           'push_message_id': 'msg-standalone-tap',
           'message_instance_id': '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+          'delivery_topology': 'individual_direct',
         },
       });
 
@@ -359,6 +472,7 @@ void main() {
         'data': {
           'push_message_id': 'msg-cold-tap',
           'message_instance_id': '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+          'delivery_topology': 'individual_direct',
         },
         'messageId': 'fcm-cold-tap',
       });
@@ -409,6 +523,7 @@ void main() {
         'data': {
           'push_message_id': 'msg-host-generic',
           'message_instance_id': '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+          'delivery_topology': 'individual_direct',
         },
       });
 
@@ -443,6 +558,7 @@ void main() {
       'data': {
         'push_message_id': 'msg-arrival-retry',
         'message_instance_id': '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+        'delivery_topology': 'individual_direct',
       },
     });
 
@@ -482,6 +598,7 @@ void main() {
         'data': {
           'push_message_id': 'msg-background-arrival',
           'message_instance_id': '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+          'delivery_topology': 'individual_direct',
         },
         'messageId': 'fcm-background-message',
       });
@@ -511,6 +628,7 @@ void main() {
           legacyMessageId: null,
           deviceId: 'device-id',
           observedAtIso: '2026-12-23T23:59:57.000Z',
+          individualDelivery: true,
         ),
         PushReceiptQueueItem(
           pushMessageId: 'msg-receipts',
@@ -519,6 +637,7 @@ void main() {
           legacyMessageId: null,
           deviceId: 'device-id',
           observedAtIso: '2026-12-24T00:01:03.000Z',
+          individualDelivery: true,
         ),
       ];
       final client = FakePushTransportClient(fetchResponse: null);
@@ -696,6 +815,7 @@ class FakePushTransportClient extends PushTransportClient {
       'action': action,
       'step_index': stepIndex,
       'message_instance_id': messageInstanceId,
+      'message_id': messageId,
       'device_id': deviceId,
       'observed_at': observedAt,
     });

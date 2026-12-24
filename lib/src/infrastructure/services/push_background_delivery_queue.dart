@@ -1,5 +1,6 @@
 import 'dart:convert';
 
+import 'package:firebase_messaging/firebase_messaging.dart';
 import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 
 class PushBackgroundDeliveryQueue {
@@ -113,6 +114,7 @@ class PushReceiptQueueItem {
     required this.legacyMessageId,
     required this.deviceId,
     required this.observedAtIso,
+    this.individualDelivery = false,
   });
 
   final String pushMessageId;
@@ -121,6 +123,32 @@ class PushReceiptQueueItem {
   final String? legacyMessageId;
   final String deviceId;
   final String observedAtIso;
+  final bool individualDelivery;
+
+  String? get receiptInstanceId =>
+      individualDelivery ? messageInstanceId : null;
+
+  String? get transportMessageId =>
+      legacyMessageId ?? (individualDelivery ? null : messageInstanceId);
+
+  bool get canQueue => individualDelivery || deviceId.isNotEmpty;
+
+  factory PushReceiptQueueItem.fromMessage({
+    required RemoteMessage message,
+    required String pushMessageId,
+    required String action,
+    required String? deviceId,
+    required DateTime observedAt,
+  }) => PushReceiptQueueItem(
+    pushMessageId: pushMessageId,
+    action: action,
+    messageInstanceId: message.data['message_instance_id']?.toString(),
+    legacyMessageId: message.messageId,
+    deviceId: deviceId ?? '',
+    observedAtIso: observedAt.toUtc().toIso8601String(),
+    individualDelivery:
+        message.data['delivery_topology'] == 'individual_direct',
+  );
 
   String get key {
     final messageReference =
@@ -138,6 +166,7 @@ class PushReceiptQueueItem {
         legacyMessageId: map['legacy_message_id']?.toString(),
         deviceId: map['device_id']?.toString() ?? '',
         observedAtIso: map['observed_at']?.toString() ?? '',
+        individualDelivery: map['individual_delivery'] == true,
       );
 
   Map<String, dynamic> toMap() => {
@@ -147,5 +176,6 @@ class PushReceiptQueueItem {
     'legacy_message_id': legacyMessageId,
     'device_id': deviceId,
     'observed_at': observedAtIso,
+    'individual_delivery': individualDelivery,
   };
 }

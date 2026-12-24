@@ -173,15 +173,11 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     if (pushMessageId == null || pushMessageId.isEmpty) return;
     final observedAt = DateTime.now().toUtc();
     final messageInstanceId = message.data['message_instance_id']?.toString();
-    final legacyMessageId = message.messageId;
-    final deviceId = await transportConfig.deviceIdProvider?.call();
     await _reportReceipt(
       client: _transportClient,
+      message: message,
       pushMessageId: pushMessageId,
       action: 'delivered',
-      messageInstanceId: messageInstanceId,
-      legacyMessageId: legacyMessageId,
-      deviceId: deviceId,
       observedAt: observedAt,
     );
     _emitPushEvent(
@@ -224,11 +220,9 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
       );
       await _reportReceipt(
         client: client,
+        message: message,
         pushMessageId: pushMessageId,
         action: 'opened',
-        messageInstanceId: messageInstanceId,
-        legacyMessageId: message.messageId,
-        deviceId: await transportConfig.deviceIdProvider?.call(),
         observedAt: observedAt,
       );
       if (hostOwnsNotificationTap && !presentDelegatedTap) {
@@ -246,12 +240,12 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
           messageInstanceId: messageInstanceId,
         ),
       );
-      await _reportDelivered(
-        message,
-        client,
+      await _reportReceipt(
+        client: client,
+        message: message,
+        pushMessageId: pushMessageId,
+        action: 'delivered',
         observedAt: observedAt,
-        messageInstanceId: messageInstanceId,
-        legacyMessageId: message.messageId,
       );
     }
     await _deliveryQueue.removeByIds([pushMessageId]);
@@ -368,7 +362,7 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     }
 
     for (final receipt in pendingReceipts) {
-      if (receipt.deviceId != deviceId) {
+      if (receipt.deviceId.isNotEmpty && receipt.deviceId != deviceId) {
         continue;
       }
       final observedAt = DateTime.tryParse(receipt.observedAtIso);
@@ -381,9 +375,9 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
           pushMessageId: receipt.pushMessageId,
           action: receipt.action,
           stepIndex: 0,
-          deviceId: receipt.deviceId,
-          messageId: receipt.legacyMessageId,
-          messageInstanceId: receipt.messageInstanceId,
+          deviceId: deviceId,
+          messageId: receipt.transportMessageId,
+          messageInstanceId: receipt.receiptInstanceId,
           observedAt: observedAt,
         );
         await _deliveryQueue.removeReceipt(receipt);
@@ -424,8 +418,7 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
             action: 'delivered',
             stepIndex: 0,
             deviceId: deviceId,
-            messageId: item.legacyMessageId,
-            messageInstanceId: item.messageInstanceId,
+            messageId: item.legacyMessageId ?? item.messageInstanceId,
             observedAt: receivedAt,
           );
           deliveryReported = true;
@@ -567,66 +560,42 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     );
   }
 
-  Future<void> _reportDelivered(
-    RemoteMessage message,
-    PushTransportClient? client, {
+  Future<void> _reportReceipt({
+    required PushTransportClient? client,
+    required RemoteMessage message,
+    required String pushMessageId,
+    required String action,
     required DateTime observedAt,
-    required String? messageInstanceId,
-    required String? legacyMessageId,
   }) async {
-    final pushMessageId = message.data['push_message_id']?.toString();
-    if (pushMessageId == null || pushMessageId.isEmpty) return;
     final deviceId = await transportConfig.deviceIdProvider?.call();
-    if (deviceId == null || deviceId.isEmpty) return;
-    await _reportReceipt(
-      client: client,
+    final receipt = PushReceiptQueueItem.fromMessage(
+      message: message,
       pushMessageId: pushMessageId,
-      action: 'delivered',
-      messageInstanceId: messageInstanceId,
-      legacyMessageId: legacyMessageId,
+      action: action,
       deviceId: deviceId,
       observedAt: observedAt,
     );
-  }
-
-  Future<void> _reportReceipt({
-    required PushTransportClient? client,
-    required String pushMessageId,
-    required String action,
-    required String? messageInstanceId,
-    required String? legacyMessageId,
-    required String? deviceId,
-    required DateTime observedAt,
-  }) async {
-    if (deviceId == null || deviceId.isEmpty) return;
-    final receipt = PushReceiptQueueItem(
-      pushMessageId: pushMessageId,
-      action: action,
-      messageInstanceId: messageInstanceId,
-      legacyMessageId: legacyMessageId,
-      deviceId: deviceId,
-      observedAtIso: observedAt.toUtc().toIso8601String(),
-    );
-    if (client == null) {
-      await _deliveryQueue.enqueueReceipt(receipt);
-      return;
-    }
-    try {
-      await client.reportAction(
-        pushMessageId: pushMessageId,
-        action: action,
-        stepIndex: 0,
-        deviceId: deviceId,
-        messageId: legacyMessageId,
-        messageInstanceId: messageInstanceId,
-        observedAt: observedAt,
-      );
-    } catch (_) {
+    if (client != null && receipt.deviceId.isNotEmpty) {
       try {
-        await _deliveryQueue.enqueueReceipt(receipt);
+        await client.reportAction(
+          pushMessageId: pushMessageId,
+          action: action,
+          stepIndex: 0,
+          deviceId: receipt.deviceId,
+          messageId: receipt.transportMessageId,
+          messageInstanceId: receipt.receiptInstanceId,
+          observedAt: observedAt,
+        );
+        return;
       } catch (_) {
-        _log('[Push] Receipt retry queue unavailable.');
+        // The observation stays eligible for retry independently of its UI.
       }
+    }
+    if (!receipt.canQueue) return;
+    try {
+      await _deliveryQueue.enqueueReceipt(receipt);
+    } catch (_) {
+      _log('[Push] Receipt retry queue unavailable.');
     }
   }
 

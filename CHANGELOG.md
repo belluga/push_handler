@@ -1,3 +1,8 @@
+## 0.4.1
+
+- Use the individual receipt protocol for deliveries identified as individual by the server. Topic and older pushes retain their existing action reporting.
+- Retain individual arrivals observed in the native background callback when transport configuration is unavailable, and retry with the original observation time when an installation is available.
+
 ## 0.4.0
 
 - Record notification arrival and explicit opening as independent observations.

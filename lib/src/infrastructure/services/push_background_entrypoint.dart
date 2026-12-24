@@ -4,10 +4,8 @@ import 'package:push_handler/push_handler.dart';
 
 @pragma('vm:entry-point')
 Future<void> pushHandlerBackgroundEntryPoint(RemoteMessage message) async {
-  final receivedAt = DateTime.now().toUtc().toIso8601String();
+  final receivedAt = DateTime.now().toUtc();
   final pushMessageId = message.data['push_message_id']?.toString();
-  final messageInstanceId = message.data['message_instance_id']?.toString();
-  final legacyMessageId = message.messageId;
   if (pushMessageId == null || pushMessageId.isEmpty) return;
 
   PushTransportStoredConfig? stored;
@@ -25,8 +23,16 @@ Future<void> pushHandlerBackgroundEntryPoint(RemoteMessage message) async {
   }
 
   log('[Push] Background entrypoint invoked.');
+  final queue = PushBackgroundDeliveryQueue();
   final resolvedStored = stored;
-  var deliveryReported = false;
+  final receipt = PushReceiptQueueItem.fromMessage(
+    message: message,
+    pushMessageId: pushMessageId,
+    action: 'delivered',
+    deviceId: resolvedStored?.deviceId,
+    observedAt: receivedAt,
+  );
+  var receiptHandled = false;
   if (resolvedStored != null) {
     final config = PushTransportConfig(
       baseUrl: resolvedStored.baseUrl,
@@ -37,53 +43,36 @@ Future<void> pushHandlerBackgroundEntryPoint(RemoteMessage message) async {
     PushTransportRegistry.configure(config);
     try {
       final client = PushTransportClient(config);
-      log(
-        '[Push] Background delivery attempt for $pushMessageId instance=${messageInstanceId ?? '-'}.',
-      );
       await client.reportDelivered(
         pushMessageId: pushMessageId,
         deviceId: resolvedStored.deviceId,
-        messageId: legacyMessageId,
-        messageInstanceId: messageInstanceId,
-        observedAt: DateTime.parse(receivedAt),
+        messageId: receipt.transportMessageId,
+        messageInstanceId: receipt.receiptInstanceId,
+        observedAt: receivedAt,
       );
-      deliveryReported = true;
-      log(
-        '[Push] Background delivery reported for $pushMessageId instance=${messageInstanceId ?? '-'}.',
-      );
+      receiptHandled = true;
     } catch (_) {
-      // Fall through to queue on failure.
       log('[Push] Background delivery failed; enqueueing.');
-      try {
-        await PushBackgroundDeliveryQueue().enqueueReceipt(
-          PushReceiptQueueItem(
-            pushMessageId: pushMessageId,
-            action: 'delivered',
-            messageInstanceId: messageInstanceId,
-            legacyMessageId: legacyMessageId,
-            deviceId: resolvedStored.deviceId,
-            observedAtIso: receivedAt,
-          ),
-        );
-        deliveryReported = true;
-      } catch (_) {
-        log('[Push] Background receipt queue unavailable.');
-      }
+    }
+  }
+  if (!receiptHandled && receipt.canQueue) {
+    try {
+      await queue.enqueueReceipt(receipt);
+      receiptHandled = true;
+    } catch (_) {
+      log('[Push] Background receipt queue unavailable.');
     }
   }
 
   try {
-    await PushBackgroundDeliveryQueue().enqueue(
+    await queue.enqueue(
       PushDeliveryQueueItem(
         pushMessageId: pushMessageId,
-        receivedAtIso: receivedAt,
-        messageInstanceId: messageInstanceId,
-        legacyMessageId: legacyMessageId,
-        deliveryReported: deliveryReported,
+        receivedAtIso: receipt.observedAtIso,
+        messageInstanceId: receipt.messageInstanceId,
+        legacyMessageId: receipt.legacyMessageId,
+        deliveryReported: receiptHandled,
       ),
-    );
-    log(
-      '[Push] Background delivery queued for $pushMessageId instance=${messageInstanceId ?? '-'}.',
     );
   } catch (error) {
     log('[Push] Background queue unavailable; skipping.');
