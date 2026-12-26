@@ -503,63 +503,269 @@ void main() {
     expect(client.actions.map((action) => action['action']), ['delivered']);
   });
 
+  for (final background in [false, true]) {
+    testWidgets(
+      'distinct legacy FCM IDs each present, background=$background',
+      (tester) async {
+        late BuildContext context;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (value) {
+                context = value;
+                return const SizedBox();
+              },
+            ),
+          ),
+        );
+        var rejectReceiptWrite = background;
+        mockSecureStorage(
+          beforeWrite: (key, _) async {
+            if (rejectReceiptWrite && key.startsWith('push_handler.receipt.')) {
+              throw PlatformException(code: 'receipt_store_unavailable');
+            }
+          },
+        );
+        final client = FakePushTransportClient(fetchResponse: buildPayload());
+        final presenter = FakePushMessagePresenter();
+        final repository = PushHandlerRepositoryDefault(
+          transportConfig: buildTransportConfig(),
+          contextProvider: () => context,
+          navigationResolver: null,
+          onBackgroundMessage: (_) async {},
+          transportClientOverride: client,
+          presenterOverride: presenter,
+          enableFirebaseMessaging: false,
+        );
+        for (final id in ['fcm-first', 'fcm-first', 'fcm-second']) {
+          final message = RemoteMessage(
+            messageId: id,
+            data: {'push_message_id': 'same-push'},
+          );
+          if (background) {
+            await pushHandlerBackgroundEntryPoint(message);
+          } else {
+            await repository.handleMessageForTesting(message);
+          }
+        }
+        if (background) {
+          rejectReceiptWrite = false;
+          await repository.flushBackgroundQueue();
+          expect(client.actions.map((action) => action['message_id']), [
+            'fcm-first',
+            'fcm-second',
+          ]);
+        }
+        expect(presenter.presented, hasLength(2));
+      },
+    );
+  }
+
   testWidgets(
-    'host owned tap reports opened once without package presentation',
+    'an overlapping flush cannot restore a host-handled presentation',
     (tester) async {
-      final queue = FakePushBackgroundDeliveryQueue();
-      final client = FakePushTransportClient(fetchResponse: buildPayload());
+      mockSecureStorage(beforeWrite: (_, _) async {});
+      late BuildContext context;
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Builder(
+            builder: (value) {
+              context = value;
+              return const SizedBox();
+            },
+          ),
+        ),
+      );
+      final queue = PushBackgroundDeliveryQueue();
+      final arrivedAt = DateTime.utc(2026, 12, 23);
+      await queue.enqueue(
+        PushDeliveryQueueItem(
+          pushMessageId: 'invite',
+          receivedAtIso: arrivedAt.toIso8601String(),
+          deliveryReported: true,
+        ),
+      );
+      final enteredGate = Completer<void>();
+      final releaseGate = Completer<void>();
       final presenter = FakePushMessagePresenter();
-      final reportGate = Completer<void>();
-      final reportStarted = Completer<void>();
-      client.reportGate = reportGate;
-      client.onReportStarted = () {
-        if (!reportStarted.isCompleted) reportStarted.complete();
-      };
-      final observedAt = DateTime.parse('2026-12-23T23:59:57.000Z');
-      DateTime? openedEventAt;
       final repository = PushHandlerRepositoryDefault(
         transportConfig: buildTransportConfig(),
-        contextProvider: null,
+        contextProvider: () => context,
         navigationResolver: null,
         onBackgroundMessage: (_) async {},
-        transportClientOverride: client,
+        transportClientOverride: FakePushTransportClient(
+          fetchResponse: buildPayload(),
+        ),
         deliveryQueueOverride: queue,
         presenterOverride: presenter,
         enableFirebaseMessaging: false,
         hostOwnsNotificationTap: true,
-        onPushEvent: (event) {
-          if (event.type == 'opened') openedEventAt = event.timestamp;
+        presentationGate: () async {
+          if (!enteredGate.isCompleted) enteredGate.complete();
+          await releaseGate.future;
         },
       );
-      final message = RemoteMessage.fromMap({
-        'data': {
-          'push_message_id': 'msg-tap',
-          'message_instance_id': '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
-          'delivery_topology': 'individual_direct',
-        },
-      });
-
+      final draining = repository.flushBackgroundQueue();
+      await enteredGate.future;
+      await queue.enqueue(
+        PushDeliveryQueueItem(
+          pushMessageId: 'invite',
+          receivedAtIso: arrivedAt.toIso8601String(),
+          legacyMessageId: 'another-fcm-id',
+          deliveryReported: true,
+        ),
+      );
       repository.handleNotificationTap(
-        message,
-        observedAt: observedAt,
+        const RemoteMessage(
+          messageId: 'opened-fcm-id',
+          data: {'push_message_id': 'invite'},
+        ),
         presentMessage: false,
       );
-      await reportStarted.future.timeout(const Duration(seconds: 2));
-      try {
-        expect(presenter.presented, isEmpty);
-        expect(client.actions.map((action) => action['action']), ['opened']);
-        expect(
-          client.actions.single['message_instance_id'],
-          '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
-        );
-        expect(client.actions.single['device_id'], 'device-id');
-        expect(client.actions.single['observed_at'], observedAt);
-        expect(openedEventAt, observedAt);
-      } finally {
-        reportGate.complete();
-      }
+      await tester.pump();
+      releaseGate.complete();
+      await draining;
+      expect(presenter.presented, isEmpty);
+      expect((await queue.load()).single.legacyMessageId, 'another-fcm-id');
+      await repository.flushBackgroundQueue();
+      expect(presenter.presented, hasLength(1));
+      expect(await queue.load(), isEmpty);
     },
   );
+
+  testWidgets('a late background arrival is suppressed after a restart', (
+    tester,
+  ) async {
+    mockSecureStorage(beforeWrite: (_, _) async {});
+    late BuildContext context;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (value) {
+            context = value;
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+    final presenter = FakePushMessagePresenter();
+    final queue = PushBackgroundDeliveryQueue();
+    PushHandlerRepositoryDefault createRepository() =>
+        PushHandlerRepositoryDefault(
+          transportConfig: buildTransportConfig(),
+          contextProvider: () => context,
+          navigationResolver: null,
+          onBackgroundMessage: (_) async {},
+          transportClientOverride: FakePushTransportClient(
+            fetchResponse: buildPayload(),
+          ),
+          deliveryQueueOverride: queue,
+          presenterOverride: presenter,
+          enableFirebaseMessaging: false,
+          hostOwnsNotificationTap: true,
+        );
+
+    const message = RemoteMessage(
+      messageId: 'late-fcm',
+      data: {'push_message_id': 'invite'},
+    );
+    createRepository().handleNotificationTap(message, presentMessage: false);
+    await tester.pump();
+    await pushHandlerBackgroundEntryPoint(message);
+    expect((await queue.load()).single.legacyMessageId, 'late-fcm');
+    await createRepository().flushBackgroundQueue();
+    expect(presenter.presented, isEmpty);
+    expect(await queue.load(), isEmpty);
+  });
+
+  testWidgets('host owned tap reports opened once without package presentation', (
+    tester,
+  ) async {
+    late BuildContext context;
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Builder(
+          builder: (value) {
+            context = value;
+            return const SizedBox();
+          },
+        ),
+      ),
+    );
+    final queue = FakePushBackgroundDeliveryQueue();
+    await queue.save([
+      PushDeliveryQueueItem(
+        pushMessageId: 'msg-tap',
+        receivedAtIso: '2026-12-23T23:59:57.000Z',
+        messageInstanceId: '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+        individualDelivery: true,
+      ),
+    ]);
+    final client = FakePushTransportClient(fetchResponse: buildPayload());
+    final presenter = FakePushMessagePresenter();
+    final reportGate = Completer<void>();
+    final reportStarted = Completer<void>();
+    client.reportGate = reportGate;
+    client.onReportStarted = () {
+      if (!reportStarted.isCompleted) reportStarted.complete();
+    };
+    final observedAt = DateTime.parse('2026-12-23T23:59:57.000Z');
+    DateTime? openedEventAt;
+    final repository = PushHandlerRepositoryDefault(
+      transportConfig: buildTransportConfig(),
+      contextProvider: () => context,
+      navigationResolver: null,
+      onBackgroundMessage: (_) async {},
+      transportClientOverride: client,
+      deliveryQueueOverride: queue,
+      presenterOverride: presenter,
+      enableFirebaseMessaging: false,
+      hostOwnsNotificationTap: true,
+      onPushEvent: (event) {
+        if (event.type == 'opened') openedEventAt = event.timestamp;
+      },
+    );
+    final message = RemoteMessage.fromMap({
+      'data': {
+        'push_message_id': 'msg-tap',
+        'message_instance_id': '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+        'delivery_topology': 'individual_direct',
+      },
+    });
+
+    repository.handleNotificationTap(
+      message,
+      observedAt: observedAt,
+      presentMessage: false,
+    );
+    await reportStarted.future.timeout(const Duration(seconds: 2));
+    try {
+      expect(presenter.presented, isEmpty);
+      expect(client.actions.map((action) => action['action']), ['opened']);
+      expect(
+        client.actions.single['message_instance_id'],
+        '71e13c57-c57d-4b39-93a2-34fe5d168b3b',
+      );
+      expect(client.actions.single['device_id'], 'device-id');
+      expect(client.actions.single['observed_at'], observedAt);
+      expect(openedEventAt, observedAt);
+    } finally {
+      reportGate.complete();
+    }
+    await tester.pump();
+    await repository.flushBackgroundQueue();
+    expect(client.actions.map((action) => action['action']), [
+      'opened',
+      'delivered',
+    ]);
+    expect(client.actions.last['observed_at'], observedAt);
+    expect(
+      presenter.presented,
+      isEmpty,
+      reason:
+          'The package must not present a queued invite whose tap the host handled.',
+    );
+  });
 
   testWidgets(
     'standalone mode still presents after the tap and reports only opened',
@@ -817,7 +1023,7 @@ void main() {
   );
 
   testWidgets(
-    'receipt queued during flush remains available for the next flush',
+    'a flush requested during recovery picks up the newly queued receipt',
     (tester) async {
       final queue = FakePushBackgroundDeliveryQueue();
       final delivered = PushReceiptQueueItem(
@@ -837,13 +1043,16 @@ void main() {
         observedAtIso: '2026-12-24T00:01:03.000Z',
       );
       queue.receipts = [delivered];
+      Future<void>? requestedFlush;
+      late final PushHandlerRepositoryDefault repository;
       final client = FakePushTransportClient(fetchResponse: null)
         ..onAction = (action) async {
           if (action['action'] == 'delivered') {
             await queue.enqueueReceipt(opened);
+            requestedFlush = repository.flushBackgroundQueue();
           }
         };
-      final repository = PushHandlerRepositoryDefault(
+      repository = PushHandlerRepositoryDefault(
         transportConfig: buildTransportConfig(),
         contextProvider: null,
         navigationResolver: null,
@@ -855,9 +1064,8 @@ void main() {
 
       await repository.flushBackgroundQueue();
 
-      expect(queue.receipts.map((item) => item.key), [opened.key]);
-      client.onAction = null;
-      await repository.flushBackgroundQueue();
+      expect(requestedFlush, isNotNull);
+      await requestedFlush;
 
       expect(client.actions.map((action) => action['action']), [
         'delivered',
@@ -1054,6 +1262,33 @@ class FakePushBackgroundDeliveryQueue extends PushBackgroundDeliveryQueue {
     if (ids.isEmpty) return;
     items = items.where((item) => !ids.contains(item.pushMessageId)).toList();
   }
+
+  @override
+  Future<void> remove(PushDeliveryQueueItem item) async {
+    items.remove(item);
+  }
+
+  @override
+  Future<void> markDeliveryReported(PushDeliveryQueueItem item) async {
+    final index = items.indexOf(item);
+    if (index != -1) items[index] = item.withDeliveryReported();
+  }
+
+  final handledTaps = <(String, String)>{};
+
+  @override
+  Future<void> recordHandledTap(
+    String pushMessageId,
+    String presentationKey,
+  ) async {
+    handledTaps.add((pushMessageId, presentationKey));
+  }
+
+  @override
+  Future<bool> wasTapHandled(
+    String pushMessageId,
+    String presentationKey,
+  ) async => handledTaps.contains((pushMessageId, presentationKey));
 
   @override
   Future<List<PushReceiptQueueItem>> loadReceipts() async => List.of(receipts);

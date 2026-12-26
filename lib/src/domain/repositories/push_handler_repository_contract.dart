@@ -207,7 +207,20 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
       return;
     }
     final messageInstanceId = message.data['message_instance_id']?.toString();
+    final presentationKey = _resolvePresentationKey(
+      pushMessageId,
+      messageInstanceId,
+      message.messageId,
+    );
     if (source == 'notification_tap') {
+      final hostHandled = hostOwnsNotificationTap && !presentDelegatedTap;
+      if (hostHandled) {
+        _markPresented(presentationKey);
+        _markPresented(pushMessageId);
+      }
+      final consumeTap = hostHandled
+          ? _recordHandledTap(pushMessageId, presentationKey)
+          : null;
       _emitPushEvent(
         PushEvent(
           type: 'opened',
@@ -225,8 +238,9 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
         action: 'opened',
         observedAt: observedAt,
       );
-      if (hostOwnsNotificationTap && !presentDelegatedTap) {
+      if (consumeTap != null) {
         _messageController.add(message);
+        await consumeTap;
         return;
       }
     } else {
@@ -248,7 +262,7 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
         observedAt: observedAt,
       );
     }
-    await _deliveryQueue.removeByIds([pushMessageId]);
+    await _consumeQueuedPresentation(pushMessageId, presentationKey);
     if (client == null) {
       if (source != 'notification_tap' || presentDelegatedTap) {
         await _deliveryQueue.enqueue(
@@ -275,13 +289,46 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
       payload.messageData,
       pushMessageId: pushMessageId,
       messageInstanceId: messageInstanceId,
+      legacyMessageId: message.messageId,
       client: client,
       deviceId: deviceId,
       deliveryId: messageInstanceId,
       source: source,
     );
     if (presented) {
-      await _deliveryQueue.removeByIds([pushMessageId]);
+      await _consumeQueuedPresentation(pushMessageId, presentationKey);
+    }
+  }
+
+  Future<void> _recordHandledTap(
+    String pushMessageId,
+    String presentationKey,
+  ) async {
+    try {
+      await _deliveryQueue.recordHandledTap(pushMessageId, presentationKey);
+      if (presentationKey != pushMessageId) {
+        await _deliveryQueue.recordHandledTap(pushMessageId, pushMessageId);
+      }
+    } catch (error) {
+      _log('[Push] Handled tap recording failed: $error');
+    }
+  }
+
+  Future<void> _consumeQueuedPresentation(
+    String pushMessageId,
+    String presentationKey,
+  ) async {
+    final items = await _deliveryQueue.load();
+    for (final item in items) {
+      final itemKey = _resolvePresentationKey(
+        item.pushMessageId,
+        item.messageInstanceId,
+        item.legacyMessageId,
+      );
+      final matches =
+          item.pushMessageId == pushMessageId &&
+          (itemKey == presentationKey || itemKey == pushMessageId);
+      if (matches) await _deliveryQueue.remove(item);
     }
   }
 
@@ -345,7 +392,28 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     );
   }
 
-  Future<void> flushBackgroundQueue() async {
+  Future<void>? _activeFlush;
+  bool _flushRequested = false;
+
+  Future<void> flushBackgroundQueue() {
+    final active = _activeFlush;
+    if (active != null) {
+      _flushRequested = true;
+      return active;
+    }
+    return _activeFlush = _drainBackgroundQueue().whenComplete(
+      () => _activeFlush = null,
+    );
+  }
+
+  Future<void> _drainBackgroundQueue() async {
+    do {
+      _flushRequested = false;
+      await _flushBackgroundQueue();
+    } while (_flushRequested);
+  }
+
+  Future<void> _flushBackgroundQueue() async {
     final client = _transportClient;
     if (client == null) return;
     final items = await _deliveryQueue.load();
@@ -412,30 +480,35 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
 
     if (items.isEmpty) return;
 
-    final nextItems = <PushDeliveryQueueItem>[];
     for (final item in items) {
       final receivedAt = DateTime.tryParse(item.receivedAtIso);
       if (receivedAt == null) {
+        await _deliveryQueue.remove(item);
         continue;
       }
       _log(
         '[Push] Background queue processing ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.',
       );
       final receipt = item.deliveryReceipt(deviceId: deviceId);
+      final receiptKey = (item.individualDelivery, receipt.key);
       var deliveryReported =
-          item.deliveryReported ||
-          reported[(item.individualDelivery, receipt.key)] == true;
+          item.deliveryReported || reported[receiptKey] == true;
       final payload = await _fetchPayload(client, item.pushMessageId);
       final expiresAt = payload?.expiresAt;
       if (expiresAt != null && receivedAt.isAfter(expiresAt)) {
         _log(
           '[Push] Background queue expired ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.',
         );
+        await _deliveryQueue.remove(item);
         continue;
       }
 
-      if (!deliveryReported && !item.individualDelivery && payload != null) {
+      if (!deliveryReported &&
+          !item.individualDelivery &&
+          payload != null &&
+          !reported.containsKey(receiptKey)) {
         deliveryReported = await _sendOrQueueReceipt(client, receipt);
+        reported[receiptKey] = deliveryReported;
       }
 
       final presented =
@@ -445,6 +518,7 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
             payload.messageData,
             pushMessageId: item.pushMessageId,
             messageInstanceId: item.messageInstanceId,
+            legacyMessageId: item.legacyMessageId,
             client: client,
             deviceId: deviceId,
             deliveryId: null,
@@ -454,26 +528,17 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
         _log(
           '[Push] Background queue sent ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.',
         );
-        await _deliveryQueue.removeByIds([item.pushMessageId]);
+        await _deliveryQueue.remove(item);
         continue;
       }
 
-      nextItems.add(
-        PushDeliveryQueueItem(
-          pushMessageId: item.pushMessageId,
-          receivedAtIso: item.receivedAtIso,
-          messageInstanceId: item.messageInstanceId,
-          legacyMessageId: item.legacyMessageId,
-          deliveryReported: deliveryReported,
-          individualDelivery: item.individualDelivery,
-        ),
-      );
+      if (deliveryReported && !item.deliveryReported) {
+        await _deliveryQueue.markDeliveryReported(item);
+      }
       _log(
         '[Push] Background queue failed ${item.pushMessageId} instance=${item.messageInstanceId ?? '-'}.',
       );
     }
-
-    await _deliveryQueue.save(nextItems);
   }
 
   Future<void> debugInjectMessageId(String messageId) async {
@@ -639,6 +704,7 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     MessageData messageData, {
     required String pushMessageId,
     String? messageInstanceId,
+    String? legacyMessageId,
     required PushTransportClient client,
     required String deviceId,
     String? deliveryId,
@@ -647,6 +713,7 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
     final presentationKey = _resolvePresentationKey(
       pushMessageId,
       messageInstanceId,
+      legacyMessageId,
     );
     if (_shouldSkipPresentation(presentationKey)) {
       _log('[Push] Presentation skipped (dedupe) for $presentationKey.');
@@ -665,6 +732,20 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
       } catch (_) {
         // Ignore gating errors to avoid blocking delivery.
       }
+    }
+    try {
+      if (source == 'background_delivery' &&
+          await _deliveryQueue.wasTapHandled(pushMessageId, presentationKey)) {
+        _clearPresenting(presentationKey);
+        return true;
+      }
+    } catch (_) {
+      _clearPresenting(presentationKey);
+      return false;
+    }
+    if (_shouldSkipPresentation(presentationKey)) {
+      _clearPresenting(presentationKey);
+      return true;
     }
     final context = contextProvider?.call();
     if (context == null) {
@@ -739,9 +820,15 @@ abstract class PushHandlerRepositoryContract with WidgetsBindingObserver {
   String _resolvePresentationKey(
     String pushMessageId,
     String? messageInstanceId,
+    String? legacyMessageId,
   ) {
-    final candidate = messageInstanceId ?? '';
-    return candidate.isNotEmpty ? candidate : pushMessageId;
+    if (messageInstanceId != null && messageInstanceId.isNotEmpty) {
+      return messageInstanceId;
+    }
+    if (legacyMessageId != null && legacyMessageId.isNotEmpty) {
+      return legacyMessageId;
+    }
+    return pushMessageId;
   }
 
   bool _shouldSkipPresentation(String presentationKey) {

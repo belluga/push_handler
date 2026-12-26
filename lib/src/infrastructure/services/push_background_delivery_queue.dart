@@ -6,40 +6,136 @@ import 'package:flutter_secure_storage/flutter_secure_storage.dart';
 class PushBackgroundDeliveryQueue {
   static const FlutterSecureStorage _storage = FlutterSecureStorage();
   static const String _queueKey = 'push_handler.delivery_queue';
+  static const String _deliveryKeyPrefix = 'push_handler.delivery.';
+  static const String _handledTapKeyPrefix = 'push_handler.handled_tap.';
+  static const Duration _handledTapRetention = Duration(days: 30);
   static const String _receiptKeyPrefix = 'push_handler.receipt.';
+  Future<void> _deliveryMutation = Future<void>.value();
 
   Future<List<PushDeliveryQueueItem>> load() async {
-    final raw = await _storage.read(key: _queueKey);
-    if (raw == null || raw.isEmpty) return <PushDeliveryQueueItem>[];
+    final values = await _storage.readAll();
+    final cutoff = DateTime.now().toUtc().subtract(_handledTapRetention);
+    for (final entry in values.entries) {
+      if (entry.key.startsWith(_handledTapKeyPrefix) &&
+          (DateTime.tryParse(entry.value)?.isBefore(cutoff) ?? true)) {
+        await _storage.delete(key: entry.key);
+      }
+    }
+    return [
+      ..._decodeLegacyQueue(values[_queueKey]),
+      for (final entry in values.entries)
+        if (entry.key.startsWith(_deliveryKeyPrefix))
+          if (_decodeDelivery(entry.value) case final item?) item,
+    ]..sort((a, b) => a.receivedAtIso.compareTo(b.receivedAtIso));
+  }
+
+  List<PushDeliveryQueueItem> _decodeLegacyQueue(String? raw) {
+    if (raw == null || raw.isEmpty) return [];
     try {
       final decoded = jsonDecode(raw);
-      if (decoded is! List) return <PushDeliveryQueueItem>[];
+      if (decoded is! List) return [];
       return decoded
           .whereType<Map<String, dynamic>>()
           .map(PushDeliveryQueueItem.fromMap)
           .toList();
     } catch (_) {
-      return <PushDeliveryQueueItem>[];
+      return [];
+    }
+  }
+
+  PushDeliveryQueueItem? _decodeDelivery(String raw) {
+    try {
+      final decoded = jsonDecode(raw);
+      return decoded is Map<String, dynamic>
+          ? PushDeliveryQueueItem.fromMap(decoded)
+          : null;
+    } catch (_) {
+      return null;
     }
   }
 
   Future<void> save(List<PushDeliveryQueueItem> items) async {
-    final encoded = jsonEncode(items.map((item) => item.toMap()).toList());
-    await _storage.write(key: _queueKey, value: encoded);
+    for (final item in await load()) {
+      await remove(item);
+    }
+    for (final item in items) {
+      await enqueue(item);
+    }
   }
 
-  Future<void> enqueue(PushDeliveryQueueItem item) async {
-    await save([item]);
-  }
+  Future<void> enqueue(PushDeliveryQueueItem item) => _storage.write(
+    key: _deliveryStorageKey(item),
+    value: jsonEncode(item.toMap()),
+  );
 
   Future<void> removeByIds(List<String> ids) async {
     if (ids.isEmpty) return;
-    final items = await load();
-    final filtered = items
-        .where((item) => !ids.contains(item.pushMessageId))
-        .toList();
-    await save(filtered);
+    for (final item in await load()) {
+      if (ids.contains(item.pushMessageId)) await remove(item);
+    }
   }
+
+  Future<void> remove(PushDeliveryQueueItem item) =>
+      _updateDelivery(item, null);
+
+  Future<void> markDeliveryReported(PushDeliveryQueueItem item) =>
+      _updateDelivery(item, item.withDeliveryReported());
+
+  Future<void> _updateDelivery(
+    PushDeliveryQueueItem item,
+    PushDeliveryQueueItem? replacement,
+  ) {
+    final key = _deliveryStorageKey(item);
+    final operation = _deliveryMutation.then((_) async {
+      if (replacement == null) {
+        await _storage.delete(key: key);
+      } else if (await _storage.read(key: key) != null) {
+        await _storage.write(key: key, value: jsonEncode(replacement.toMap()));
+      }
+
+      final legacy = _decodeLegacyQueue(await _storage.read(key: _queueKey));
+      if (!legacy.any((entry) => _deliveryStorageKey(entry) == key)) return;
+      final remaining = [
+        for (final entry in legacy)
+          if (_deliveryStorageKey(entry) != key)
+            entry.toMap()
+          else if (replacement != null)
+            replacement.toMap(),
+      ];
+      if (remaining.isEmpty) {
+        await _storage.delete(key: _queueKey);
+      } else {
+        await _storage.write(key: _queueKey, value: jsonEncode(remaining));
+      }
+    });
+    // A failed storage write must not prevent later queue operations.
+    _deliveryMutation = operation.then<void>((_) {}, onError: (Object _) {});
+    return operation;
+  }
+
+  String _deliveryStorageKey(PushDeliveryQueueItem item) =>
+      '$_deliveryKeyPrefix${base64Url.encode(utf8.encode(jsonEncode(item.storageIdentity)))}';
+
+  Future<void> recordHandledTap(String pushMessageId, String presentationKey) =>
+      _storage.write(
+        key: _handledTapStorageKey(pushMessageId, presentationKey),
+        value: DateTime.now().toUtc().toIso8601String(),
+      );
+
+  Future<bool> wasTapHandled(
+    String pushMessageId,
+    String presentationKey,
+  ) async {
+    final raw = await _storage.read(
+      key: _handledTapStorageKey(pushMessageId, presentationKey),
+    );
+    final recordedAt = DateTime.tryParse(raw ?? '');
+    return recordedAt != null &&
+        DateTime.now().toUtc().difference(recordedAt) <= _handledTapRetention;
+  }
+
+  String _handledTapStorageKey(String pushMessageId, String presentationKey) =>
+      '$_handledTapKeyPrefix${base64Url.encode(utf8.encode(jsonEncode([pushMessageId, presentationKey])))}';
 
   Future<List<PushReceiptQueueItem>> loadReceipts() async {
     final values = await _storage.readAll();
@@ -136,6 +232,22 @@ class PushDeliveryQueueItem {
   final String? legacyMessageId;
   final bool deliveryReported;
   final bool individualDelivery;
+
+  List<String?> get storageIdentity => [
+    pushMessageId,
+    messageInstanceId,
+    legacyMessageId,
+    receivedAtIso,
+  ];
+
+  PushDeliveryQueueItem withDeliveryReported() => PushDeliveryQueueItem(
+    pushMessageId: pushMessageId,
+    receivedAtIso: receivedAtIso,
+    messageInstanceId: messageInstanceId,
+    legacyMessageId: legacyMessageId,
+    deliveryReported: true,
+    individualDelivery: individualDelivery,
+  );
 
   PushReceiptQueueItem deliveryReceipt({required String deviceId}) =>
       PushReceiptQueueItem(

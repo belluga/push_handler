@@ -1,3 +1,8 @@
+## 0.4.2
+
+- Suppress queued package presentation when the host handles a notification tap, while preserving delivery and open receipts.
+- Deduplicate legacy presentation by FCM message ID and retain distinct observations during background recovery.
+
 ## 0.4.1
 
 - Use the individual receipt protocol for deliveries identified as individual by the server. Topic and older pushes retain their existing action reporting.
