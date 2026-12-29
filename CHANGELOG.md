@@ -1,3 +1,19 @@
+## 0.4.2
+
+- Suppress queued package presentation when the host handles a notification tap, while preserving delivery and open receipts.
+- Deduplicate legacy presentation by FCM message ID and retain distinct observations during background recovery.
+
+## 0.4.1
+
+- Use the individual receipt protocol for deliveries identified as individual by the server. Topic and older pushes retain their existing action reporting.
+- Retain individual arrivals observed in the native background callback when transport configuration is unavailable, and retry with the original observation time when an installation is available.
+
+## 0.4.0
+
+- Record notification arrival and explicit opening as independent observations.
+- Preserve the original observation time when retrying an unsent receipt.
+- Allow host apps to forward the notification tap while retaining the package's standalone behavior.
+
 ## 0.3.0
 
 - Update Firebase Core and Firebase Messaging to their compatible 5.x and 17.x releases.

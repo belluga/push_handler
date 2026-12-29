@@ -19,5 +19,6 @@ class PushHandlerRepositoryDefault extends PushHandlerRepositoryContract {
     super.authChangeStream,
     super.platformResolver,
     super.onPushEvent,
+    super.hostOwnsNotificationTap,
   });
 }

@@ -8,23 +8,36 @@ class PushHandler {
   final Future<void> Function(RemoteMessage) onbackgroundStartMessage;
   final Future<void> Function(RemoteMessage)? onMessage;
   final Future<void> Function(RemoteMessage)? onMessageOpenedApp;
+  final bool dispatchOpenedAppToOnMessage;
+  final bool listenForNotificationTaps;
+  final bool registerBackgroundHandler;
 
   PushHandler({
     required this.onbackgroundStartMessage,
     this.onMessage,
     this.onMessageOpenedApp,
+    this.dispatchOpenedAppToOnMessage = true,
+    this.listenForNotificationTaps = true,
+    this.registerBackgroundHandler = true,
   });
 
   Future<void> init() async {
-    final RemoteMessage? _initialMessage = await FCMService.getInitialMessage();
+    if (listenForNotificationTaps) {
+      final RemoteMessage? _initialMessage =
+          await FCMService.getInitialMessage();
 
-    if (_initialMessage != null) {
-      _onMessageOpenedApp(_initialMessage);
+      if (_initialMessage != null) {
+        _onMessageOpenedApp(_initialMessage);
+      }
     }
 
     FirebaseMessaging.onMessage.listen(_onMessage);
-    FirebaseMessaging.onMessageOpenedApp.listen(_onMessageOpenedApp);
-    FirebaseMessaging.onBackgroundMessage(onbackgroundStartMessage);
+    if (listenForNotificationTaps) {
+      FirebaseMessaging.onMessageOpenedApp.listen(_onMessageOpenedApp);
+    }
+    if (registerBackgroundHandler) {
+      FirebaseMessaging.onBackgroundMessage(onbackgroundStartMessage);
+    }
   }
 
   static Future<String?> getToken() async => FCMService.getToken();
@@ -43,7 +56,13 @@ class PushHandler {
   }
 
   void _onMessageOpenedApp(RemoteMessage messageReceived) {
-    _onMessage(messageReceived);
+    messageStreamValue.addValue(messageReceived);
+    if (dispatchOpenedAppToOnMessage) {
+      final onMessageHandler = onMessage;
+      if (onMessageHandler != null) {
+        unawaited(onMessageHandler(messageReceived));
+      }
+    }
     final handler = onMessageOpenedApp;
     if (handler != null) {
       unawaited(handler(messageReceived));
@@ -51,5 +70,6 @@ class PushHandler {
   }
 
   static Future<void> onBackgroundMessage(
-      RemoteMessage messageReceived) async {}
+    RemoteMessage messageReceived,
+  ) async {}
 }

@@ -1,14 +1,15 @@
 import 'package:flutter/material.dart';
 import 'package:push_handler/push_handler.dart';
 
-typedef PushActionReporter = Future<void> Function({
-  required String action,
-  required int stepIndex,
-  required StepData step,
-  String? buttonKey,
-  ButtonData? button,
-  String? deviceId,
-});
+typedef PushActionReporter =
+    Future<void> Function({
+      required String action,
+      required int stepIndex,
+      required StepData step,
+      String? buttonKey,
+      ButtonData? button,
+      String? deviceId,
+    });
 
 class PushMessagePresenter {
   PushMessagePresenter({
@@ -19,14 +20,15 @@ class PushMessagePresenter {
     this.onStepSubmit,
     this.stepValidator,
     this.onCustomAction,
-  })  : _contextProvider = contextProvider,
-        _navigationResolver = navigationResolver;
+  }) : _contextProvider = contextProvider,
+       _navigationResolver = navigationResolver;
 
   final BuildContext? Function()? _contextProvider;
   final PushNavigationResolver? _navigationResolver;
   final Future<bool> Function(StepData step)? gatekeeper;
   final Future<List<OptionItem>> Function(OptionSource source)? optionsBuilder;
-  final Future<void> Function(AnswerPayload answer, StepData step)? onStepSubmit;
+  final Future<void> Function(AnswerPayload answer, StepData step)?
+  onStepSubmit;
   final String? Function(StepData step, String? value)? stepValidator;
   final Future<void> Function(ButtonData button, StepData step)? onCustomAction;
 
@@ -81,15 +83,6 @@ class PushMessagePresenter {
         action: 'submit',
         stepIndex: stepIndex == -1 ? currentStepIndex : stepIndex,
         step: step,
-        deviceId: deviceId,
-      );
-    }
-
-    if (messageData.steps.isNotEmpty) {
-      await reportAction(
-        action: 'opened',
-        stepIndex: 0,
-        step: messageData.steps.first,
         deviceId: deviceId,
       );
     }
@@ -173,19 +166,16 @@ class PushMessagePresenter {
     }
   }
 
-    Future<void> _showDialog({
-      required WidgetBuilder builder,
-      required MessageData messageData,
-      required PushActionReporter reportAction,
-      String? deviceId,
-      int Function()? stepIndexProvider,
-    }) async {
+  Future<void> _showDialog({
+    required WidgetBuilder builder,
+    required MessageData messageData,
+    required PushActionReporter reportAction,
+    String? deviceId,
+    int Function()? stepIndexProvider,
+  }) async {
     final context = _contextProvider?.call();
     if (context == null) return;
-    await showDialog(
-      context: context,
-      builder: builder,
-    );
+    await showDialog(context: context, builder: builder);
     final stepIndex = stepIndexProvider?.call() ?? 0;
     final step = _resolveStep(messageData: messageData, stepIndex: stepIndex);
     await reportAction(
@@ -239,9 +229,9 @@ class PushMessagePresenter {
     await showModalBottomSheet(
       context: context,
       isDismissible: false,
-      backgroundColor: Theme.of(context).colorScheme.surface.withValues(
-            alpha: 0,
-          ),
+      backgroundColor: Theme.of(
+        context,
+      ).colorScheme.surface.withValues(alpha: 0),
       builder: (context) => InkWell(
         onTap: () => _showGeneralDialog(
           builder: (context) => PushScreenFull(
@@ -348,29 +338,29 @@ class PushMessagePresenter {
             stepIndexProvider: stepIndexProvider,
           ),
           child: PushSnackBarContent(
-          messageData: messageData,
-          navigationResolver: navigationResolver,
-          onStepChanged: onStepChanged,
-          onButtonPressed: onButtonPressed,
-          onCustomAction: onCustomAction,
-          gatekeeper: gatekeeper,
-          optionsBuilder: optionsBuilder,
-          onStepSubmit: onStepSubmit,
-          stepValidator: stepValidator,
-          onGateBlocked: onGateBlocked,
-          onTapExpand: () => _showGeneralDialog(
-            builder: (context) => PushScreenFull(
-              messageData: messageData,
-              navigationResolver: navigationResolver,
-              onStepChanged: onStepChanged,
-              onButtonPressed: onButtonPressed,
-              onCustomAction: onCustomAction,
-              gatekeeper: gatekeeper,
-              optionsBuilder: optionsBuilder,
-              onStepSubmit: onStepSubmit,
-              stepValidator: stepValidator,
-              onGateBlocked: onGateBlocked,
-            ),
+            messageData: messageData,
+            navigationResolver: navigationResolver,
+            onStepChanged: onStepChanged,
+            onButtonPressed: onButtonPressed,
+            onCustomAction: onCustomAction,
+            gatekeeper: gatekeeper,
+            optionsBuilder: optionsBuilder,
+            onStepSubmit: onStepSubmit,
+            stepValidator: stepValidator,
+            onGateBlocked: onGateBlocked,
+            onTapExpand: () => _showGeneralDialog(
+              builder: (context) => PushScreenFull(
+                messageData: messageData,
+                navigationResolver: navigationResolver,
+                onStepChanged: onStepChanged,
+                onButtonPressed: onButtonPressed,
+                onCustomAction: onCustomAction,
+                gatekeeper: gatekeeper,
+                optionsBuilder: optionsBuilder,
+                onStepSubmit: onStepSubmit,
+                stepValidator: stepValidator,
+                onGateBlocked: onGateBlocked,
+              ),
               messageData: messageData,
               reportAction: reportAction,
               deviceId: deviceId,
@@ -391,7 +381,10 @@ class PushMessagePresenter {
     );
   }
 
-  StepData _resolveStep({required MessageData messageData, required int stepIndex}) {
+  StepData _resolveStep({
+    required MessageData messageData,
+    required int stepIndex,
+  }) {
     if (stepIndex >= 0 && stepIndex < messageData.steps.length) {
       return messageData.steps[stepIndex];
     }
