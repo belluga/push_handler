@@ -56,54 +56,58 @@ void main() {
       context: context,
       presenter: presenter,
       actions: actions,
-      reportAction: ({
-        required String action,
-        required int stepIndex,
-        required StepData step,
-        String? buttonKey,
-        ButtonData? button,
-        String? deviceId,
-      }) async {
-        actions.add({
-          'action': action,
-          'step_index': stepIndex,
-          'button_key': buttonKey,
-          'step_slug': step.slug,
-        });
-      },
+      reportAction:
+          ({
+            required String action,
+            required int stepIndex,
+            required StepData step,
+            String? buttonKey,
+            ButtonData? button,
+            String? deviceId,
+          }) async {
+            actions.add({
+              'action': action,
+              'step_index': stepIndex,
+              'button_key': buttonKey,
+              'step_slug': step.slug,
+            });
+          },
       resolvedRouteProvider: () => resolvedRoute,
     );
   }
 
-  testWidgets('popup layout reports opened, step_viewed, dismissed', (tester) async {
-    final harness = await pumpHarness(tester);
-    final messageData = buildMessageData(
-      layoutType: MessageLayoutType.popup,
-    );
+  testWidgets(
+    'automatic popup presentation does not report an opened receipt',
+    (tester) async {
+      final harness = await pumpHarness(tester);
+      final messageData = buildMessageData(layoutType: MessageLayoutType.popup);
 
-    final presentFuture = harness.presenter.present(
-      messageData: messageData,
-      reportAction: harness.reportAction,
-    );
-    await tester.pumpAndSettle();
-
-    expect(find.byType(Dialog), findsOneWidget);
-
-    await tester.tap(find.text('Continuar').first);
-    await tester.pump();
-    if (find.byType(Dialog).evaluate().isNotEmpty) {
-      Navigator.of(harness.context).pop();
+      final presentFuture = harness.presenter.present(
+        messageData: messageData,
+        reportAction: harness.reportAction,
+      );
       await tester.pumpAndSettle();
-    }
-    await presentFuture;
 
-    final actions = harness.actions.map((item) => item['action']).toList();
-    expect(actions, contains('opened'));
-    expect(actions, contains('step_viewed'));
-    expect(actions, contains('dismissed'));
-  });
+      expect(find.byType(Dialog), findsOneWidget);
 
-  testWidgets('fullScreen layout reports step_viewed and clicked', (tester) async {
+      await tester.tap(find.text('Continuar').first);
+      await tester.pump();
+      if (find.byType(Dialog).evaluate().isNotEmpty) {
+        Navigator.of(harness.context).pop();
+        await tester.pumpAndSettle();
+      }
+      await presentFuture;
+
+      final actions = harness.actions.map((item) => item['action']).toList();
+      expect(actions, isNot(contains('opened')));
+      expect(actions, contains('step_viewed'));
+      expect(actions, contains('dismissed'));
+    },
+  );
+
+  testWidgets('fullScreen layout reports step_viewed and clicked', (
+    tester,
+  ) async {
     final harness = await pumpHarness(tester);
     final messageData = buildMessageData(
       layoutType: MessageLayoutType.fullScreen,
@@ -142,8 +146,7 @@ void main() {
     final actions = harness.actions;
     expect(
       actions.any(
-        (item) =>
-            item['action'] == 'step_viewed' && item['step_index'] == 1,
+        (item) => item['action'] == 'step_viewed' && item['step_index'] == 1,
       ),
       isTrue,
     );
@@ -177,7 +180,7 @@ void main() {
     await presentFuture;
 
     final actions = harness.actions.map((item) => item['action']).toList();
-    expect(actions, contains('opened'));
+    expect(actions, isNot(contains('opened')));
     expect(actions, contains('dismissed'));
   });
 
@@ -199,11 +202,13 @@ void main() {
     await presentFuture;
 
     final actions = harness.actions.map((item) => item['action']).toList();
-    expect(actions, contains('opened'));
+    expect(actions, isNot(contains('opened')));
     expect(actions, contains('dismissed'));
   });
 
-  testWidgets('actionButton layout expands to full screen on tap', (tester) async {
+  testWidgets('actionButton layout expands to full screen on tap', (
+    tester,
+  ) async {
     final harness = await pumpHarness(tester);
     final messageData = buildMessageData(
       layoutType: MessageLayoutType.actionButton,
