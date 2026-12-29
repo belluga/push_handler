@@ -7,12 +7,8 @@ class PushTransportClient {
   final PushTransportConfig _config;
   bool get _enableDebugLogs => _config.enableDebugLogs;
 
-  PushTransportClient(this._config)
-      : _dio = Dio(
-          BaseOptions(
-            baseUrl: _config.resolvedBaseUrl,
-          ),
-        );
+  PushTransportClient(this._config, {Dio? dioOverride})
+    : _dio = dioOverride ?? Dio(BaseOptions(baseUrl: _config.resolvedBaseUrl));
 
   Future<void> registerDevice({
     required String deviceId,
@@ -37,9 +33,7 @@ class PushTransportClient {
   }) async {
     await _dio.delete(
       'push/unregister',
-      data: {
-        'device_id': deviceId,
-      },
+      data: {'device_id': deviceId},
       options: Options(headers: await _buildAuthHeaders(tokenOverride)),
     );
   }
@@ -68,9 +62,32 @@ class PushTransportClient {
     Map<String, dynamic>? metadata,
     String? idempotencyKey,
     String? messageId,
+    String? messageInstanceId,
+    DateTime? observedAt,
     String? tokenOverride,
   }) async {
-    final resolvedIdempotencyKey = idempotencyKey ??
+    final canonicalReceipt =
+        (action == 'delivered' || action == 'opened') &&
+        _isUuid(messageInstanceId);
+    if (canonicalReceipt) {
+      final body = <String, dynamic>{
+        'action': action,
+        'message_instance_id': messageInstanceId,
+        'device_id': deviceId,
+        'observed_at': (observedAt ?? DateTime.now().toUtc())
+            .toUtc()
+            .toIso8601String(),
+      };
+      await _dio.post(
+        'push/messages/$pushMessageId/actions',
+        data: body,
+        options: Options(headers: await _buildAuthHeaders(tokenOverride)),
+      );
+      return;
+    }
+
+    final resolvedIdempotencyKey =
+        idempotencyKey ??
         buildIdempotencyKey(
           pushMessageId: pushMessageId,
           action: action,
@@ -127,6 +144,8 @@ class PushTransportClient {
     required String pushMessageId,
     String? deviceId,
     String? messageId,
+    String? messageInstanceId,
+    DateTime? observedAt,
     String? tokenOverride,
   }) async {
     await reportAction(
@@ -135,16 +154,21 @@ class PushTransportClient {
       stepIndex: 0,
       deviceId: deviceId,
       messageId: messageId,
+      messageInstanceId: messageInstanceId,
+      observedAt: observedAt,
       tokenOverride: tokenOverride,
     );
   }
 
+  static bool _isUuid(String? value) =>
+      value != null &&
+      RegExp(
+        r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89abAB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$',
+      ).hasMatch(value);
+
   Future<Map<String, String>> _buildAuthHeaders(String? tokenOverride) async {
-    final token =
-        tokenOverride ?? await _config.tokenProvider?.call() ?? '';
-    final headers = <String, String>{
-      'Accept': 'application/json',
-    };
+    final token = tokenOverride ?? await _config.tokenProvider?.call() ?? '';
+    final headers = <String, String>{'Accept': 'application/json'};
     if (token.isNotEmpty) {
       headers['Authorization'] = 'Bearer $token';
     }

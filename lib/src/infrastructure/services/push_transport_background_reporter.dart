@@ -4,7 +4,12 @@ import 'package:push_handler/src/infrastructure/services/push_transport_config.d
 import 'package:push_handler/src/infrastructure/services/push_transport_registry.dart';
 
 class PushTransportBackgroundReporter {
-  static Future<void> reportDelivered(String pushMessageId) async {
+  static Future<void> reportDelivered(
+    String pushMessageId, {
+    String? messageInstanceId,
+    String? deviceId,
+    DateTime? observedAt,
+  }) async {
     final config = PushTransportRegistry.config;
     if (config == null) {
       if (_shouldLog(null)) {
@@ -15,10 +20,14 @@ class PushTransportBackgroundReporter {
 
     try {
       final client = PushTransportClient(config);
-      final deviceId = await config.deviceIdProvider?.call();
+      final resolvedDeviceId =
+          deviceId ?? await config.deviceIdProvider?.call();
       await client.reportDelivered(
         pushMessageId: pushMessageId,
-        deviceId: deviceId,
+        deviceId: resolvedDeviceId,
+        messageId: messageInstanceId,
+        messageInstanceId: messageInstanceId,
+        observedAt: observedAt,
       );
     } catch (error) {
       if (_shouldLog(config)) {
@@ -28,5 +37,4 @@ class PushTransportBackgroundReporter {
   }
 }
 
-bool _shouldLog(PushTransportConfig? config) =>
-    config?.enableDebugLogs ?? true;
+bool _shouldLog(PushTransportConfig? config) => config?.enableDebugLogs ?? true;
